@@ -37,6 +37,7 @@ import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { speechHttpApiLayer } from "./http.ts";
 import * as MathSpeech from "./MathSpeech.ts";
@@ -59,6 +60,7 @@ const principalWith = (scopes: ReadonlySet<AuthEnvironmentScope>) =>
 const principal = (...scopes: AuthEnvironmentScope[]) => principalWith(new Set(scopes));
 
 const dependencies = Layer.mergeAll(
+  Layer.mock(ProviderInstanceRegistry)({ getInstance: () => Effect.undefined }),
   Layer.mock(CloudSpeech.CloudSpeech)({}),
   Layer.mock(SpeechSynthesisStreams.SpeechSynthesisStreams)({}),
   Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -373,6 +375,7 @@ effectIt.effect(
       expect(yield* Effect.promise(() => saved.text())).toBe("");
       const keys = yield* call("keys");
       expect(yield* Effect.promise(() => keys.json())).toEqual({
+        codexSubscription: false,
         openai: true,
         xai: false,
       });
@@ -415,6 +418,23 @@ effectIt.effect(
         headers: { "content-type": "application/octet-stream" },
         body: encodeSpeechPcmRequest(new Uint8Array(4), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS),
       };
+      const subscription = yield* call("codex/transcribe", audio);
+      expect(subscription.status).toBe(422);
+      expect(yield* Effect.promise(() => subscription.json())).toEqual({
+        _tag: "CloudSpeechError",
+        provider: "codex",
+        reason: "subscription-unavailable",
+      });
+      // The OpenAI key above was available. A missing Codex sign-in must never use it.
+      expect(transcribe).toHaveBeenCalledTimes(1);
+      expect(
+        (yield* call("codex/key", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ key: "fixture" }),
+        })).status,
+      ).toBe(400);
+      expect(save).toHaveBeenCalledTimes(2);
       expect((yield* call("openrouter/transcribe?model=openrouter%2Fauto", audio)).status).toBe(
         400,
       );

@@ -284,6 +284,7 @@ export function ComposerDictationButton(props: {
   readonly state: VoiceInputState;
   readonly statusLabel: string | null;
   readonly isAvailable: boolean;
+  readonly offerSetup?: boolean;
   readonly disabled?: boolean;
   readonly onStart: () => void;
   readonly onStop: () => void;
@@ -293,14 +294,16 @@ export function ComposerDictationButton(props: {
   const navigation = useNavigation();
   const phase = props.state.phase;
   if (!props.isAvailable) {
-    if (phase !== "error" || props.state.errorCode === "no-speech") return null;
+    if (!props.offerSetup && (phase !== "error" || props.state.errorCode === "no-speech"))
+      return null;
     const closeInspectorSheet = use(InspectorSheetContext);
     const openVoice = () => navigation.navigate("SettingsVoice");
     return (
       <VoiceActionButton
         size={props.size}
-        accessibilityLabel={gt`Voice`}
-        icon="gearshape"
+        accessibilityLabel={props.offerSetup ? gt`Set up dictation` : gt`Voice`}
+        icon={props.offerSetup ? "mic" : "gearshape"}
+        disabled={props.disabled}
         onPress={closeInspectorSheet ? () => closeInspectorSheet(openVoice) : openVoice}
       />
     );

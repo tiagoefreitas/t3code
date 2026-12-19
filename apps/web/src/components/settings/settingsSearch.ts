@@ -677,6 +677,9 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Transcribe with"),
     to: "/settings/voice",
     searchTerms: [
+      msg("Codex subscription"),
+      msg("ChatGPT"),
+      msg("Multilingual"),
       msg(
         "send microphone audio dictation destination speech voice stt transcription environment machine consent privacy cloud OpenAI Grok OpenRouter",
       ),

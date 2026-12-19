@@ -58,6 +58,7 @@ function layerFor(
   encryptionAvailable = true,
   key: Ref.Ref<string> | null = null,
   fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
+  envOverrides: Record<string, string | undefined> = {},
 ) {
   const layerEnvironment = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
@@ -71,7 +72,10 @@ function layerFor(
     runningUnderArm64Translation: false,
   }).pipe(
     Layer.provide(
-      Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_HOME: baseDir })),
+      Layer.mergeAll(
+        NodeServices.layer,
+        DesktopConfig.layerTest({ T3CODE_HOME: baseDir, ...envOverrides }),
+      ),
     ),
   );
   const layerSafeStorage = layerSafeStorageFor(encryptionAvailable, key);
@@ -322,5 +326,70 @@ describe("DesktopConnectionCatalogStore", () => {
         assert.isNotEmpty(yield* savedFilesHolding(environment.stateDir, original));
       }),
     ),
+  );
+
+  it.effect(
+    "isolates an alternate catalog file without touching the default catalog or legacy secrets",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-connection-catalog-voice-test-",
+        });
+        const stateDir = path.join(baseDir, "userdata");
+        yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+        const stockCatalogPath = path.join(stateDir, "connection-catalog.json");
+        const stockLegacyPath = path.join(stateDir, "saved-environments.json");
+        const stockCatalog = JSON.stringify({
+          version: 1,
+          encryptedCatalog: Base64.encode(textEncoder.encode("other-app-key:secret")),
+        });
+        const stockLegacy = JSON.stringify({
+          version: 1,
+          records: [
+            {
+              environmentId: "stock-remote",
+              label: "Stock Remote",
+              httpBaseUrl: "http://127.0.0.1:3773/",
+              wsBaseUrl: "ws://127.0.0.1:3773/",
+              createdAt: "2026-06-03T00:00:00.000Z",
+              lastConnectedAt: null,
+              encryptedBearerToken: Base64.encode(textEncoder.encode("other-app-key:token")),
+            },
+          ],
+        });
+        yield* fileSystem.writeFileString(stockCatalogPath, stockCatalog);
+        yield* fileSystem.writeFileString(stockLegacyPath, stockLegacy);
+
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
+          Effect.provide(
+            layerFor(baseDir, true, null, NodeServices.layer, {
+              T3CODE_DESKTOP_APP_USER_MODEL_ID: "com.t3tools.t3code.voice.mac",
+            }),
+          ),
+        );
+        assert.deepStrictEqual(yield* store.get, Option.none());
+        assert.isTrue(yield* store.set(emptyCatalog));
+        assert.deepStrictEqual(yield* store.get, Option.some(emptyCatalog));
+        assert.equal(yield* fileSystem.readFileString(stockCatalogPath), stockCatalog);
+        assert.equal(yield* fileSystem.readFileString(stockLegacyPath), stockLegacy);
+        assert.isTrue(
+          yield* fileSystem.exists(
+            path.join(
+              baseDir,
+              "Library",
+              "Application Support",
+              "code-voice-v2",
+              "voice-client",
+              "connection-catalog-voice.json",
+            ),
+          ),
+        );
+        const names = yield* fileSystem.readDirectory(stateDir);
+        assert.isFalse(
+          names.some((name) => name.includes("undecryptable") || name.includes("unreadable")),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

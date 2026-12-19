@@ -1112,6 +1112,15 @@ describe("sidebar thread card layout", () => {
     for (const state of states) {
       await expect.element(screen.getByText(thread(state).title).first()).toBeVisible();
     }
+    const workingRow = screen.container.querySelector<HTMLElement>(
+      '[data-thread-item$="thread-working"]',
+    )!;
+    const pinnedRow = screen.container.querySelector<HTMLElement>(
+      '[data-thread-item$="thread-pinned"]',
+    )!;
+    expect(
+      workingRow.compareDocumentPosition(pinnedRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     if (!("hidden" in layout && layout.hidden.includes("pullRequest"))) {
       await expect.element(screen.getByRole("link", { name: /PR #4242/ })).toBeInTheDocument();
     }

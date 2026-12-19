@@ -1,6 +1,8 @@
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -91,8 +93,22 @@ const { logInfo: logBootstrapInfo, logWarning: logBootstrapWarning } =
 const { logInfo: logStartupInfo, logError: logStartupError } =
   DesktopObservability.makeComponentLogger("desktop-startup");
 
+const DEFAULT_PORT_HANDOFF_WAIT = Duration.seconds(3);
+const DEFAULT_PORT_HANDOFF_POLL = Duration.millis(150);
+
+const canListenOnAllHosts = Effect.fn("canListenOnAllHosts")(function* (port: number) {
+  const net = yield* NetService.NetService;
+  for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
+    if (!(yield* net.canListenOnHost(port, host))) {
+      return false;
+    }
+  }
+  return true;
+});
+
 const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(function* (
   configuredPort: Option.Option<number>,
+  options: { readonly waitForDefaultPort?: boolean } = {},
 ) {
   if (Option.isSome(configuredPort)) {
     return {
@@ -101,18 +117,17 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
     } as const;
   }
 
-  const net = yield* NetService.NetService;
-  for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
-    let availableOnEveryHost = true;
-
-    for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
-      if (!(yield* net.canListenOnHost(port, host))) {
-        availableOnEveryHost = false;
-        break;
-      }
+  if (options.waitForDefaultPort) {
+    const deadline =
+      (yield* Clock.currentTimeMillis) + Duration.toMillis(DEFAULT_PORT_HANDOFF_WAIT);
+    while (!(yield* canListenOnAllHosts(DEFAULT_DESKTOP_BACKEND_PORT))) {
+      if ((yield* Clock.currentTimeMillis) >= deadline) break;
+      yield* Effect.sleep(DEFAULT_PORT_HANDOFF_POLL);
     }
+  }
 
-    if (availableOnEveryHost) {
+  for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
+    if (yield* canListenOnAllHosts(port)) {
       return {
         port,
         selectedByScan: true,
@@ -202,14 +217,10 @@ const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange
   );
 });
 
-const startLocalBackend = Effect.gen(function* () {
-  const state = yield* DesktopState.DesktopState;
+const prepareDesktopClient = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
-  const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
-  const desktopWindow = yield* DesktopWindow.DesktopWindow;
   yield* logBootstrapInfo("bootstrap start");
 
-  const settings = yield* desktopSettings.get;
   const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
   const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
   yield* electronProtocol.registerDesktopProtocol({
@@ -226,7 +237,13 @@ const startLocalBackend = Effect.gen(function* () {
   yield* (yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage).load(
     yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath,
   );
+});
 
+const startLocalBackend = Effect.gen(function* () {
+  const state = yield* DesktopState.DesktopState;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  const settings = yield* (yield* DesktopAppSettings.DesktopAppSettings).get;
   if (!settings.localEnvironmentEnabled) {
     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
     return false;
@@ -241,10 +258,26 @@ const startLocalBackend = Effect.gen(function* () {
 
   yield* DesktopBackendPool.recoverLocalBackend;
   // A backend started while another server holds this home's lock can only exit with code 78.
+  const waitForHome = environment.isVoiceDesktop === true;
+  // Open the paired client while the other desktop or service has the writer lock.
+  // Its server, app-control socket and CLI remain the owner's until the lock clears.
+  const paired = waitForHome && (yield* DesktopHomeOwner.isHomeOwnershipLocked());
+  if (paired) {
+    yield* Ref.set(state.usingPairedHost, true);
+    yield* logBootstrapInfo("opening paired client while waiting for the local server");
+    yield* desktopWindow.ensureMain;
+  }
   if (
     !(settings.wslOnly && settings.wslBackendEnabled) &&
-    !(yield* DesktopHomeOwner.awaitHomeAvailable())
+    !(yield* DesktopHomeOwner.awaitHomeAvailable({
+      waitIndefinitely: waitForHome,
+      isQuitting: Ref.get(state.quitting),
+    }))
   ) {
+    if (yield* Ref.get(state.quitting)) {
+      yield* logBootstrapInfo("bootstrap stopped waiting for T3 home because app is quitting");
+      return false;
+    }
     const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
     yield* logBootstrapWarning("bootstrap found another server owning the T3 home", {
       owner: Option.getOrNull(owner),
@@ -257,7 +290,9 @@ const startLocalBackend = Effect.gen(function* () {
     return false;
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
+  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort, {
+    waitForDefaultPort: waitForHome,
+  });
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
@@ -299,6 +334,18 @@ const startLocalBackend = Effect.gen(function* () {
     yield* desktopWindow.showConnectingSplash;
   }
   yield* primaryBackend.start;
+  if (paired) {
+    // The preload caches the local topology for one page lifetime. Switch only
+    // after the new server is accepting requests, without changing preferences.
+    yield* Effect.forkScoped(
+      Effect.gen(function* () {
+        if (!(yield* primaryBackend.waitForReady(Duration.infinity))) return;
+        if (yield* Ref.get(state.quitting)) return;
+        yield* Ref.set(state.usingPairedHost, false);
+        yield* desktopWindow.runMainContentsCommand("reload");
+      }),
+    );
+  }
   yield* logBootstrapInfo("bootstrap backend start requested");
   yield* Effect.forkScoped(restartOnFeatureFlagChange(primaryBackend));
   // The renderer asks for this token first; minting it at readiness saves a round trip.
@@ -337,9 +384,11 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
   yield* Effect.forkScoped(
     (yield* DesktopShellEnvironment.DesktopShellEnvironment).awaitUserShellDiscovery.pipe(
       Effect.flatMap((found) =>
-        found || environment.platform === "win32"
-          ? installCli
-          : logBootstrapInfo("skipped installing the t3 command without the shell PATH"),
+        environment.platform === "darwin"
+          ? logBootstrapInfo("kept the existing t3 command for this side-by-side installation")
+          : found || environment.platform === "win32"
+            ? installCli
+            : logBootstrapInfo("skipped installing the t3 command without the shell PATH"),
       ),
     ),
   );
@@ -456,14 +505,23 @@ const startup = Effect.gen(function* () {
     (yield* DesktopCustomFrontend.DesktopCustomFrontend).start,
     { startImmediately: true },
   );
+  yield* prepareDesktopClient.pipe(
+    Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
+  );
+  const configureClient = Effect.gen(function* () {
+    yield* previewPasskeys.configure;
+    yield* Fiber.join(frontendStarted);
+    yield* applicationMenu.configure.pipe(
+      Effect.ensuring(Deferred.succeed(languageReady, undefined)),
+    );
+  });
+  // A paired Voice window is usable even if the other app owns the home
+  // for the entire session. Install its menu and shortcuts before waiting.
+  if (environment.isVoiceDesktop) yield* configureClient;
   const backendStarted = yield* startLocalBackend.pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );
-  yield* previewPasskeys.configure;
-  yield* Fiber.join(frontendStarted);
-  yield* applicationMenu.configure.pipe(
-    Effect.ensuring(Deferred.succeed(languageReady, undefined)),
-  );
+  if (!environment.isVoiceDesktop) yield* configureClient;
   // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
   yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
   yield* bootstrap(backendStarted).pipe(

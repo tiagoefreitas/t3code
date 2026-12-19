@@ -249,12 +249,16 @@ export function sidebarListItemId(item: SidebarListItem): string {
 }
 
 function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number): SidebarSection {
-  let section: SidebarSection = "pinned";
+  const pinnedHeaderIndex = items.findIndex(
+    (item) => item.kind === "marker" && item.marker === "pinned-header",
+  );
+  let section: SidebarSection = pinnedHeaderIndex > 0 ? "attention" : "pinned";
   for (let i = 0; i < index && i < items.length; i += 1) {
     const item = items[i]!;
     if (item.kind !== "marker") continue;
-    if (item.marker === "pinned-divider") section = "active";
-    else if (item.marker === "working-header") section = "working";
+    if (item.marker === "working-header") section = "working";
+    else if (item.marker === "pinned-header") section = "pinned";
+    else if (item.marker === "pinned-divider") section = "active";
     else if (item.marker === "snoozed-header") section = "snoozed";
     else if (item.marker === "settled-header") section = "settled";
   }
@@ -319,7 +323,13 @@ export function resolveSidebarDropTarget(
         while (inGroup(rest[at - 1], host)) at -= 1;
         at -= 1;
       }
+    } else if (over.kind === "marker" && over.marker === "pinned-header" && !down) {
+      // Dropping a pinned group on the Pinned label lands at the top of Pinned, never into Working.
+      at += 1;
     }
+  } else if (over.kind === "marker" && over.marker === "pinned-header" && !down) {
+    // Dropping on the Pinned label lands at the top of Pinned, never above it into Working.
+    at += 1;
   } else if (over.kind === "group" && !down) {
     // A collapsed heading takes the drop, whichever member the open thread leaves visible.
     if (over.collapsed || !inGroup(items[overIndex + 1], over.group)) at += 1;
@@ -329,25 +339,26 @@ export function resolveSidebarDropTarget(
   }
   const moved = [...rest.slice(0, at), ...block, ...rest.slice(at)];
   const section = sectionAtSidebarSlot(moved, at);
-  if (section === "working" || section === "snoozed") return null;
+  if (section === "working" || section === "attention" || section === "snoozed") return null;
   if (active.kind === "group" && (section !== active.section || section === "settled")) return null;
   const pinnedOrder: string[] = [];
   const activeOrder: string[] = [];
   const pinnedRows: string[] = [];
   const activeRows: string[] = [];
   let listsGroup = active.kind === "group" || active.group !== undefined;
-  let currentSection: SidebarSection = "pinned";
+  const movedPinnedHeaderIndex = moved.findIndex(
+    (item) => item.kind === "marker" && item.marker === "pinned-header",
+  );
+  let currentSection: SidebarSection = movedPinnedHeaderIndex > 0 ? "attention" : "pinned";
   for (const item of moved) {
     if (item.kind === "marker") {
-      if (item.marker === "pinned-divider") currentSection = "active";
-      else if (
-        item.marker === "working-header" ||
-        item.marker === "snoozed-header" ||
-        item.marker === "settled-header"
-      )
-        break;
+      if (item.marker === "working-header") currentSection = "working";
+      else if (item.marker === "pinned-header") currentSection = "pinned";
+      else if (item.marker === "pinned-divider") currentSection = "active";
+      else if (item.marker === "snoozed-header" || item.marker === "settled-header") break;
       continue;
     }
+    if (currentSection !== "pinned" && currentSection !== "active") continue;
     (currentSection === "pinned" ? pinnedRows : activeRows).push(item.key);
     if (item.kind === "thread")
       (currentSection === "pinned" ? pinnedOrder : activeOrder).push(item.key);
@@ -387,8 +398,8 @@ export function resolveSidebarDropTarget(
     if (!item) return null;
     if (item.kind === "marker") {
       // The Pinned label and the placeholders sit inside a section, before its rows. A drop on
-      // one still has the section's first row as its bound; without it the keys sort last.
-      return item.marker === "pinned-header" || item.marker.endsWith("-placeholder")
+      // one still has the section's first row as its bound; never cross pinned-header upward into Working.
+      return (item.marker === "pinned-header" && step > 0) || item.marker.endsWith("-placeholder")
         ? lead(index + step, step)
         : null;
     }

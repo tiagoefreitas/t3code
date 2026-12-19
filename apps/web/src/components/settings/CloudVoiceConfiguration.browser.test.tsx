@@ -37,7 +37,11 @@ vi.mock("../../state/environments", async (importOriginal) => {
             },
             environment: {
               platform: { os: "linux", arch: "x64" },
-              capabilities: { voiceTranscription: true, cloudVoiceTranscription: true },
+              capabilities: {
+                voiceTranscription: true,
+                cloudVoiceTranscription: true,
+                codexSubscriptionDictation: true,
+              },
             },
           },
         },
@@ -353,4 +357,54 @@ it("updates the read-aloud missing-key warning after saving and removing a key",
   } finally {
     await updateClientSettings({ readAloud: previous });
   }
+});
+
+it("checks the Codex subscription separately from API keys and confirms before changing the device", async () => {
+  chooseAudioDestination({ kind: "environment", environmentId: id });
+  let signedIn = false;
+  const calls: string[] = [];
+  await withVoicePanel(
+    (url) => {
+      if (!url.pathname.startsWith("/api/voice/cloud/")) return null;
+      calls.push(url.pathname);
+      return Promise.resolve(
+        Response.json({ openai: true, xai: false, codexSubscription: signedIn }),
+      );
+    },
+    async (screen) => {
+      const destination = screen.getByRole("combobox", { name: "Transcribe with" });
+      const chooseCodex = async () => {
+        await destination.click();
+        await page.getByRole("option", { name: "Codex subscription via Laptop" }).click();
+      };
+      await chooseCodex();
+      const dialog = page.getByRole("dialog");
+      await expect
+        .element(dialog.getByText("Sign in with ChatGPT in Codex on Laptop."))
+        .toBeVisible();
+      signedIn = true;
+      await dialog.getByRole("button", { name: "Retry" }).click();
+      await expect.element(dialog.getByRole("button", { name: "Use Codex" })).toBeEnabled();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect.element(destination).toHaveTextContent("Laptop");
+      await chooseCodex();
+      await dialog.getByRole("button", { name: "Use Codex" }).click();
+      await expect.element(destination).toHaveTextContent("Codex subscription via Laptop");
+      await expect
+        .element(
+          screen.getByText("OpenAI transcribes completed recordings in the language you speak."),
+        )
+        .toBeVisible();
+      await expect
+        .element(screen.getByRole("button", { name: "Manage key" }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(screen.getByRole("combobox", { name: "Language" }))
+        .not.toBeInTheDocument();
+      await destination.click();
+      await page.getByRole("option", { name: "Off", exact: true }).click();
+      await expect.element(destination).toHaveTextContent("Off");
+      expect(new Set(calls)).toEqual(new Set(["/api/voice/cloud/keys"]));
+    },
+  );
 });

@@ -3,6 +3,10 @@
 import type { DesktopBridge, ThreadId } from "@t3tools/contracts";
 
 interface ImportMetaEnv {
+  readonly VITE_T3_VOICE_MAC_ID?: string;
+  readonly VITE_T3_VOICE_LOCAL_ID?: string;
+  readonly VITE_T3_VOICE_REMOTE_ID?: string;
+  readonly VITE_T3_VOICE_MAC_PUBLIC_KEY?: string;
   readonly VITE_HTTP_URL: string;
   readonly VITE_WS_URL: string;
   readonly VITE_HOSTED_APP_URL: string;

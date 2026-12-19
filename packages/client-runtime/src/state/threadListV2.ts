@@ -24,6 +24,7 @@ import {
   createMemoizedSettledThreadSorter,
   deriveThreadListShelves,
   filterVisibleThreadListThreads,
+  orderPinnedThreadRows,
   partitionThreadList,
   resolveThreadListSection,
   searchThreadList,
@@ -446,12 +447,10 @@ export function getThreadListV2OrderedSection(input: {
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
       : null;
   // Moves plan against the visible order, which keeps group members together.
-  return [
-    ...adjacentGroupMembers(
-      applyPendingThreadOrder(ordered, input.section, pending),
-      input.section !== "pinned",
-    ),
-  ];
+  const rows = applyPendingThreadOrder(ordered, input.section, pending);
+  return input.section === "pinned"
+    ? orderPinnedThreadRows(rows, input.now)
+    : [...adjacentGroupMembers(rows, true)];
 }
 
 export type ThreadListV2Variant = "card" | "slim" | "folder";
@@ -678,6 +677,7 @@ export interface ThreadListV2Layout {
   readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>;
   readonly workingCount: number;
   readonly workingShelfHeaderIndex: number | null;
+  readonly workingShelfEndIndex?: number | null;
   readonly snoozedCount: number;
   readonly snoozedShelfHeaderIndex: number | null;
   readonly settledCount: number;
@@ -940,6 +940,7 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
   readonly workingCount?: number;
   readonly workingShelfExpanded?: boolean;
   readonly workingShelfHeaderIndex?: number | null;
+  readonly workingShelfEndIndex?: number | null;
   readonly snoozedCount?: number;
   readonly snoozedShelfExpanded?: boolean;
   readonly snoozedShelfHeaderIndex?: number | null;
@@ -995,20 +996,18 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
   }));
   const workingCount = input.workingCount ?? 0;
   const workingShelfHeaderIndex = input.workingShelfHeaderIndex ?? null;
+  const workingEnd =
+    workingShelfHeaderIndex !== null && workingCount > 0
+      ? (input.workingShelfEndIndex ?? workingShelfHeaderIndex)
+      : 0;
   const snoozedCount = input.snoozedCount ?? 0;
   const snoozedShelfHeaderIndex = input.snoozedShelfHeaderIndex ?? null;
   const settledCount = input.settledCount ?? 0;
   const settledShelfHeaderIndex = input.settledShelfHeaderIndex ?? null;
   const snoozedEnd = settledShelfHeaderIndex ?? threadItems.length;
-  const workingEnd = snoozedShelfHeaderIndex ?? snoozedEnd;
-  const activeEnd = workingShelfHeaderIndex ?? workingEnd;
+  const activeEnd = snoozedShelfHeaderIndex ?? snoozedEnd;
   const shelfDisabled = input.shelfPreferencesLoading === true;
-  const result: ThreadListV2ListItem<P>[] = [
-    ...pendingItems,
-    ...(input.projectFolders != null
-      ? spliceProjectFolderListItems(threadItems, activeEnd, input.projectFolders, shelfDisabled)
-      : threadItems.slice(0, activeEnd)),
-  ];
+  const result: ThreadListV2ListItem<P>[] = [...pendingItems];
   if (workingShelfHeaderIndex !== null && workingCount > 0) {
     result.push({
       type: "v2-working-shelf",
@@ -1019,6 +1018,16 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
     });
     result.push(...threadItems.slice(workingShelfHeaderIndex, workingEnd));
   }
+  result.push(
+    ...(input.projectFolders != null
+      ? spliceProjectFolderListItems(
+          threadItems,
+          activeEnd,
+          input.projectFolders,
+          shelfDisabled,
+        ).slice(workingEnd)
+      : threadItems.slice(workingEnd, activeEnd)),
+  );
   if (snoozedShelfHeaderIndex !== null && snoozedCount > 0) {
     result.push({
       type: "v2-snoozed-shelf",
@@ -1171,6 +1180,7 @@ export function buildThreadListV2Items(input: {
       listedSettledThreads: [],
       workingCount: 0,
       workingShelfHeaderIndex: null,
+      workingShelfEndIndex: null,
       snoozedCount: 0,
       snoozedShelfHeaderIndex: null,
       settledCount: 0,
@@ -1181,9 +1191,13 @@ export function buildThreadListV2Items(input: {
   }
 
   // A pending reorder can split a group, so its members are put back together.
-  const orderedPinned = adjacentGroupMembers(
-    applyPendingThreadOrder(partition.pinnedThreads, "pinned", pending),
-  );
+  const orderedPinned =
+    pending?.section === "pinned"
+      ? orderPinnedThreadRows(
+          applyPendingThreadOrder(partition.pinnedThreads, "pinned", pending),
+          now,
+        )
+      : partition.pinnedThreads;
   const orderedActive =
     projectFolders !== null || workingShelfEnabled
       ? partition.activeThreads
@@ -1225,6 +1239,19 @@ export function buildThreadListV2Items(input: {
       });
     }
   };
+  const workingShelfHeaderIndex = shelves.workingCount > 0 ? items.length : null;
+  push(shelves.visibleWorkingThreads, { variant: "card", snoozed: false, pinned: false });
+  const workingShelfEndIndex = workingShelfHeaderIndex === null ? null : items.length;
+  for (const thread of partition.attentionThreads) {
+    items.push({
+      thread,
+      variant: "card",
+      snoozed: false,
+      pinned: thread.pinnedAt != null,
+      wokeAt: resolveThreadListV2WokeAt(thread, { now }),
+      isLast: false,
+    });
+  }
   push(orderedPinned, { variant: "card", snoozed: false, pinned: true });
   let folders: ThreadListV2ProjectFolder[] | null = null;
   if (projectFolders !== null) {
@@ -1239,8 +1266,6 @@ export function buildThreadListV2Items(input: {
   } else {
     push(orderedActive, { variant: "card", snoozed: false, pinned: false });
   }
-  const workingShelfHeaderIndex = shelves.workingCount > 0 ? items.length : null;
-  push(shelves.visibleWorkingThreads, { variant: "card", snoozed: false, pinned: false });
   const snoozedShelfHeaderIndex = shelves.snoozedCount > 0 ? items.length : null;
   push(shelves.visibleSnoozedThreads, { variant: "slim", snoozed: true, pinned: false });
   const settledShelfHeaderIndex = shelves.settledCount > 0 ? items.length : null;
@@ -1260,6 +1285,7 @@ export function buildThreadListV2Items(input: {
     listedSettledThreads: shelves.listedSettledThreads,
     workingCount: shelves.workingCount,
     workingShelfHeaderIndex,
+    workingShelfEndIndex,
     snoozedCount: shelves.snoozedCount,
     snoozedShelfHeaderIndex,
     settledCount: shelves.settledCount,

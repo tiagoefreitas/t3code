@@ -39,6 +39,7 @@ import {
   probeCodexUsageLimits,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
+import { readDictationLogin, transcribeCodexAudio } from "../CodexDictation.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
   watchDirectoryEntry,
@@ -358,15 +359,17 @@ export const CodexDriver: ProviderDriver<
     // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
     // conflate them with shared homes.
     const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
+    const launch = {
+      binaryPath: effectiveConfig.binaryPath,
+      homePath: effectiveConfig.homePath,
+      launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+      environment: processEnv,
+    };
+    const dictationLogin = codexHelper.withClient(launch, readDictationLogin);
     const auth = yield* makeCodexCliAuth({
       instanceId,
       credentialKey: `codex:${accountKey}`,
-      launch: {
-        binaryPath: effectiveConfig.binaryPath,
-        homePath: effectiveConfig.homePath,
-        launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-        environment: processEnv,
-      },
+      launch,
       onChanged: codexHelper.invalidateAll.pipe(
         Effect.andThen(snapshot.refresh),
         Effect.ignoreCause({ log: true }),
@@ -513,6 +516,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       consumeResetCredit,
+      transcribeDictation: (audio) => transcribeCodexAudio(httpClient, dictationLogin, audio),
       auth,
       orchestrationAdapter,
       textGeneration,

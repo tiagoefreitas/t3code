@@ -15,7 +15,8 @@ import {
   AuthSettingsWriteScope,
   CLOUD_SPEECH_LABELS,
   CLOUD_SPEECH_PROVIDER_NAMES,
-  CloudSpeechProvider,
+  CloudDictationProvider,
+  type CloudSpeechProvider,
   CloudSpeechApiKey,
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   type CloudSpeechModelId,
@@ -43,6 +44,8 @@ import {
   chooseVoiceDestination,
   pendingCloudVoiceChoice,
   cloudVoiceConnectionAtom,
+  codexVoiceConnectionAtom,
+  codexVoiceReadyAtom,
   cloudVoiceKeysAtom,
   cloudVoiceModelsAtom,
   runSpeech,
@@ -53,50 +56,65 @@ type Props = { environment: EnvironmentPresentation; active: CloudDestination | 
 const isApiKey = Schema.is(CloudSpeechApiKey);
 
 /** The cloud method row for one environment; opens the provider sheet. */
-export function CloudVoiceChoice({
-  environment,
-  active,
-  open,
-  onOpenChange,
-}: Props & { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function CloudVoiceChoice({ environment, active, onOpen }: Props & { onOpen: () => void }) {
   const gt = useGT();
-  const usable = useAtomValue(cloudVoiceConnectionAtom(environment.environmentId)) !== null;
+  const cloud = useAtomValue(cloudVoiceConnectionAtom(environment.environmentId));
+  const codex = useAtomValue(codexVoiceConnectionAtom(environment.environmentId));
+  const usable = !!cloud || !!codex;
+  if (
+    !active &&
+    !codex &&
+    !environment.serverConfig?.environment.capabilities.cloudVoiceTranscription
+  )
+    return null;
+  const providerLabel =
+    active?.provider === "codex"
+      ? gt`Codex subscription`
+      : active
+        ? `${CLOUD_SPEECH_LABELS[active.provider]}${active.provider === "openrouter" ? ` · ${active.model}` : ""}`
+        : null;
+  const description =
+    providerLabel ??
+    (!usable
+      ? gt`Not connected`
+      : codex
+        ? [environment.label, gt`Codex subscription`, "…"].join(" · ")
+        : gt`Use your own API key`);
   return (
-    <>
-      <ListChoiceRow
-        label={gt`Cloud provider`}
-        description={
-          active
-            ? `${CLOUD_SPEECH_LABELS[active.provider]}${active.provider === "openrouter" ? ` · ${active.model}` : ""}`
-            : usable
-              ? gt`Use your own API key`
-              : gt`Not connected`
-        }
-        selected={active !== null}
-        disabled={!usable}
-        onPress={() => onOpenChange(true)}
-      />
-      {open && (
-        <CloudVoiceSheet
-          environment={environment}
-          active={active}
-          onClose={() => onOpenChange(false)}
-        />
-      )}
-    </>
+    <ListChoiceRow
+      label={gt`Cloud provider`}
+      description={description}
+      selected={active !== null}
+      disabled={!usable}
+      onPress={onOpen}
+    />
   );
 }
 
 /** The status line for a cloud destination: which provider transcribes, and through what. */
 export function CloudVoiceStatus({ environment, active }: Props & { active: CloudDestination }) {
   const gt = useGT();
-  const usable = useAtomValue(cloudVoiceConnectionAtom(environment.environmentId)) !== null;
+  const usable =
+    useAtomValue(
+      (active.provider === "codex" ? codexVoiceConnectionAtom : cloudVoiceConnectionAtom)(
+        environment.environmentId,
+      ),
+    ) !== null;
+  const codexReady = useAtomValue(codexVoiceReadyAtom(environment.environmentId));
   return (
     <VoiceStatusRow
-      label={`${CLOUD_SPEECH_LABELS[active.provider]}${active.provider === "openrouter" ? ` · ${active.model}` : ""}`}
+      label={
+        active.provider === "codex"
+          ? gt`Codex subscription`
+          : `${CLOUD_SPEECH_LABELS[active.provider]}${active.provider === "openrouter" ? ` · ${active.model}` : ""}`
+      }
       description={
         usable
-          ? gt`Audio is sent through ${{ environment: environment.label }} using its API key.`
+          ? active.provider === "codex"
+            ? codexReady
+              ? gt`OpenAI transcribes completed recordings in the language you speak.`
+              : gt`Sign in with ChatGPT in Codex on ${{ environment: environment.label }}.`
+            : gt`Audio is sent through ${{ environment: environment.label }} using its API key.`
           : gt`Not connected`
       }
     />
@@ -152,6 +170,8 @@ export function CloudVoiceSheet({ environment, active, onClose }: Props & { onCl
   const messages = useMessages();
   const id = environment.environmentId;
   const connection = useAtomValue(cloudVoiceConnectionAtom(id));
+  const codex = useAtomValue(codexVoiceConnectionAtom(id));
+  const codexReady = useAtomValue(codexVoiceReadyAtom(id));
   const keys = useAtomValue(cloudVoiceKeysAtom(id));
   const reload = useAtomRefresh(cloudVoiceKeysAtom(id));
   const canManage = useEnvironmentScope(id, AuthSettingsWriteScope);
@@ -234,8 +254,10 @@ export function CloudVoiceSheet({ environment, active, onClose }: Props & { onCl
   };
   const catalog = AsyncResult.isSuccess(models) ? (models.value?.models ?? null) : null;
   const content = (() => {
-    if (!AsyncResult.isSuccess(keys) || !keys.value || !connection)
-      return (
+    const saved = AsyncResult.isSuccess(keys) && connection ? keys.value : null;
+    const showCodex = codex !== null || active?.provider === "codex";
+    const keyStatus =
+      connection || !showCodex ? (
         <ListSection>
           <ListActionRow
             label={
@@ -249,60 +271,105 @@ export function CloudVoiceSheet({ environment, active, onClose }: Props & { onCl
             onPress={reload}
           />
         </ListSection>
-      );
-    const saved = keys.value;
+      ) : null;
+    if (!saved && !showCodex) return keyStatus;
     if (!editing)
       return (
         <>
           <ListSection
-            footer={gt`Audio is sent through ${{ environment: environment.label }} using its API key.`}
+            footer={
+              showCodex
+                ? undefined
+                : gt`Audio is sent through ${{ environment: environment.label }} using its API key.`
+            }
           >
-            {CloudSpeechProvider.literals.map((provider, index) => {
-              const label = CLOUD_SPEECH_LABELS[provider];
-              const routed = provider === "openrouter";
-              const key = saved[provider];
-              const isActive = active?.provider === provider;
-              return (
-                <ListChoiceRow
-                  key={provider}
-                  label={label}
-                  leading={
-                    <ProviderIcon provider={provider === "openai" ? "codex" : provider} size={20} />
-                  }
-                  selected={isActive}
-                  separated={index > 0}
-                  disabled={key === undefined || (!key && !canManage) || saving}
-                  description={
-                    key === undefined
-                      ? gt`Update the environment to use this provider`
-                      : isActive && key && canManage
-                        ? gt`Tap to manage key`
-                        : key
-                          ? gt`API key saved`
-                          : canManage
-                            ? gt`Add an API key to use this provider`
-                            : gt`Ask an environment administrator to add an API key`
-                  }
-                  onPress={() => {
-                    if (!key) return edit(provider, true);
-                    if (isActive) {
-                      if (canManage) edit(provider, false);
-                      return;
+            {CloudDictationProvider.literals
+              .filter((provider) => (provider === "codex" ? showCodex : saved !== null))
+              .map((provider, index) => {
+                if (provider === "codex") {
+                  const selected = active?.provider === provider;
+                  const ready = codexReady && saved?.codexSubscription !== false;
+                  return (
+                    <ListChoiceRow
+                      key={provider}
+                      label={gt`Codex subscription`}
+                      leading={<ProviderIcon provider={provider} size={20} />}
+                      selected={selected}
+                      separated={index > 0}
+                      disabled={!ready || saving}
+                      description={
+                        !codex
+                          ? gt`Connect to ${{ environment: environment.label }} to use Codex dictation.`
+                          : !ready
+                            ? gt`Sign in with ChatGPT in Codex on ${{ environment: environment.label }}.`
+                            : gt`Multilingual via ${{ environment: environment.label }}. Detects your language automatically.`
+                      }
+                      onPress={() => {
+                        if (selected || !ready || saving) return;
+                        const commit = pendingCloudVoiceChoice(id, provider);
+                        Dialog.confirm({
+                          title: gt`Use Codex for dictation?`,
+                          message: gt`Finished recordings go through ${{ environment: environment.label }} to OpenAI using its default Codex subscription. No API key is needed. Choose This device to switch back.`,
+                          confirmText: gt`Use Codex`,
+                          onConfirm: () => {
+                            enable(commit);
+                            onClose();
+                          },
+                        });
+                      }}
+                    />
+                  );
+                }
+                if (!saved) return null;
+                const label = CLOUD_SPEECH_LABELS[provider];
+                const routed = provider === "openrouter";
+                const key = saved[provider];
+                const isActive = active?.provider === provider;
+                return (
+                  <ListChoiceRow
+                    key={provider}
+                    label={label}
+                    leading={
+                      <ProviderIcon
+                        provider={provider === "openai" ? "codex" : provider}
+                        size={20}
+                      />
                     }
-                    Dialog.confirm({
-                      title: gt`Use ${{ provider: label }} for dictation?`,
-                      message: gt`${{ disclosure: cloudSpeechDisclosure(provider, environment.label, messages) }} Select This device to stop sharing.`,
-                      confirmText: gt`Use ${{ provider: label }}`,
-                      onConfirm: () =>
-                        enable(
-                          pendingCloudVoiceChoice(id, provider, routed ? routedModel : undefined),
-                        ),
-                    });
-                  }}
-                />
-              );
-            })}
+                    selected={isActive}
+                    separated={index > 0}
+                    disabled={key === undefined || (!key && !canManage) || saving}
+                    description={
+                      key === undefined
+                        ? gt`Update the environment to use this provider`
+                        : isActive && key && canManage
+                          ? gt`Tap to manage key`
+                          : key
+                            ? gt`API key saved`
+                            : canManage
+                              ? gt`Add an API key to use this provider`
+                              : gt`Ask an environment administrator to add an API key`
+                    }
+                    onPress={() => {
+                      if (!key) return edit(provider, true);
+                      if (isActive) {
+                        if (canManage) edit(provider, false);
+                        return;
+                      }
+                      Dialog.confirm({
+                        title: gt`Use ${{ provider: label }} for dictation?`,
+                        message: gt`${{ disclosure: cloudSpeechDisclosure(provider, environment.label, messages) }} Select This device to stop sharing.`,
+                        confirmText: gt`Use ${{ provider: label }}`,
+                        onConfirm: () =>
+                          enable(
+                            pendingCloudVoiceChoice(id, provider, routed ? routedModel : undefined),
+                          ),
+                      });
+                    }}
+                  />
+                );
+              })}
           </ListSection>
+          {!saved && keyStatus}
           {active?.provider === "openrouter" &&
             (catalog ? (
               <ModelPicker
@@ -331,6 +398,7 @@ export function CloudVoiceSheet({ environment, active, onClose }: Props & { onCl
         </>
       );
 
+    if (!saved) return keyStatus;
     const provider = editing.provider;
     const label = CLOUD_SPEECH_LABELS[provider];
     const company = CLOUD_SPEECH_PROVIDER_NAMES[provider];

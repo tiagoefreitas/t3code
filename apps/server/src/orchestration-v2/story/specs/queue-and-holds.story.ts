@@ -309,4 +309,123 @@ describe("Spec: Queue and Holds", () => {
       Story.runs(t1, ["completed", "completed", "cancelled"]),
     );
   });
+
+  it.effect(
+    "drains queued user messages without an explicit model pick after switching away from a usage-limited provider",
+    () => {
+      const story = Story.make({
+        name: "queue-follows-provider-switch-after-limit",
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex" },
+          codex_alt: { driver: "codex" },
+        },
+      });
+      const t1 = Thread.ref("follows-after-alt-turn");
+      const t2 = Thread.ref("follows-after-set-model");
+      return story(
+        Story.when(Thread.create(t1, { modelSelection: codexModel })),
+        Story.when(Thread.send(t1, "limited")),
+        Story.turnStarts(t1, "limited"),
+        // No explicit modelSelection: the queued run follows the thread's active model/provider.
+        Story.when(Thread.queue(t1, "follows-thread")),
+        Story.emit(
+          Provider.turnFailed(t1, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+        Story.runs(t1, ["failed", "queued"]),
+
+        Story.when(Thread.send(t1, "alt-turn", { modelSelection: altModel })),
+        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /alt-turn/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        // Once the alt provider turn finishes, the queued message drains on codex_alt automatically.
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /follows-thread/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "completed", "completed"]),
+
+        // Switching the idle limited thread directly with setModel also wakes its following queue.
+        Story.when(Thread.create(t2, { modelSelection: codexModel })),
+        Story.when(Thread.send(t2, "limited-2")),
+        Story.turnStarts(t2, "limited-2"),
+        Story.when(Thread.queue(t2, "follows-idle")),
+        Story.emit(
+          Provider.turnFailed(t2, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+        Story.runs(t2, ["failed", "queued"]),
+        Story.when(Thread.setModel(t2, altModel)),
+        Story.call(story.providers.codex.unloadThread, { threadId: t2 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t2, text: /follows-idle/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t2)),
+        Story.emit(Provider.turnCompleted(t2)),
+        Story.runs(t2, ["failed", "completed"]),
+      );
+    },
+  );
+
+  it.effect(
+    "starts a usage-limit-held queued message immediately when edited onto an available provider",
+    () => {
+      const story = Story.make({
+        name: "queue-edit-retarget-unblocks-limit",
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex" },
+          codex_alt: { driver: "codex" },
+        },
+      });
+      const t1 = Thread.ref("edit-retarget-limit");
+      return story(
+        Story.when(Thread.create(t1, { modelSelection: codexModel })),
+        Story.when(Thread.send(t1, "limited")),
+        Story.turnStarts(t1, "limited"),
+        Story.when(Thread.queue(t1, "pinned-codex", { modelSelection: codexModel })),
+        Story.emit(
+          Provider.turnFailed(t1, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+        Story.when(Thread.send(t1, "alt-turn", { modelSelection: altModel })),
+        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /alt-turn/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "queued", "completed"]),
+
+        // Retargeting the pinned queued run to codex_alt starts it right away.
+        Story.when(
+          Thread.editQueued(t1, 0, {
+            text: "pinned-codex",
+            modelSelection: altModel,
+          }),
+        ),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /pinned-codex/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "completed", "completed"]),
+      );
+    },
+  );
 });

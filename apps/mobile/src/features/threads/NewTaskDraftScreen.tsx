@@ -62,6 +62,7 @@ import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import {
   clearComposerDraftContent,
   getComposerDraftSnapshot,
+  promoteComposerDraft,
   updateComposerDraftSettings,
   scheduleUnusedComposerAttachmentCleanup,
 } from "../../state/use-composer-drafts";
@@ -104,6 +105,10 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { ConnectionStatusDot } from "../connection/ConnectionStatusDot";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom } from "../../state/preferences";
+import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
+import { launchEmptyVoiceThread, voiceMode } from "../voice-mode/voiceMode";
+import { waitForThreadShell, watchShownPage } from "./threadForkNavigation";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 
@@ -737,6 +742,112 @@ export function NewTaskDraftScreen(props: {
     return message.messageId;
   }
 
+  async function handleStartDraftVoice(): Promise<void> {
+    const selectedProject = flow.selectedProject;
+    const draftKey = flow.draftKey;
+    if (
+      !selectedProject ||
+      !draftKey ||
+      !environmentConnected ||
+      cloneBlocksStart ||
+      !isIncomingShareReady ||
+      isImportingShare ||
+      isComposerInteractionLocked ||
+      appAtomRegistry.get(composerContextImportsAtom)[draftKey]
+    ) {
+      return;
+    }
+    if (!readEnvironmentScope(selectedProject.environmentId, AuthOrchestrationOperateScope)) {
+      return;
+    }
+    const draft = getComposerDraftSnapshot(draftKey);
+    const modelSelection =
+      resolveSelectableModelSelection(
+        selectedEnvironmentServerConfig,
+        draft.modelSelection ?? null,
+        selectedProject.id,
+      ) ?? flow.selectedModel;
+    const workspaceSelection = flow.resolveWorkspaceSelection(draft.workspaceSelection);
+    const workspaceMode = workspaceSelection.mode;
+    const branch = resolveProjectThreadCreationBranch({
+      workspaceMode,
+      selectedBranch: workspaceSelection.branch ?? null,
+      currentCheckoutBranch: flow.currentCheckoutBranchName,
+    });
+    if (
+      !modelSelection ||
+      flow.submitting ||
+      (workspaceMode === "worktree" && flow.isGitRepo && !branch)
+    ) {
+      return;
+    }
+    if (
+      isModelSelectionUnavailable(
+        selectedEnvironmentServerConfig,
+        modelSelection,
+        selectedProject.id,
+      )
+    ) {
+      const { title, detail } = describeUnavailableModelSelection(
+        selectedEnvironmentServerConfig,
+        modelSelection,
+        selectedProject.id,
+      );
+      Dialog.alert(title, detail);
+      return;
+    }
+    const repositories =
+      workspaceMode === "worktree"
+        ? resolveWorktreeRepositorySelection({
+            choices: flow.worktreeRepositoryChoices,
+            chosen: workspaceSelection.repositories,
+          }).strategyRepositories?.map((repository) => repository.path)
+        : undefined;
+    const startFromOrigin = workspaceSelection.startFromOrigin ?? flow.startFromOrigin;
+    const threadId = ThreadId.make(creationMetadata.threadId);
+    const target = { environmentId: selectedProject.environmentId, threadId };
+    const stillHere = watchShownPage();
+    flow.setSubmitting(true);
+    const launched = await settlePromise(() =>
+      launchEmptyVoiceThread({
+        environmentId: selectedProject.environmentId,
+        threadId,
+        projectId: selectedProject.id,
+        title: gt`New thread`,
+        modelSelection,
+        runtimeMode: flow.runtimeMode,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        envMode: workspaceMode,
+        branch,
+        worktreePath:
+          workspaceMode === "worktree" ? null : (workspaceSelection.worktreePath ?? null),
+        ...(startFromOrigin ? { startFromOrigin: true } : {}),
+        ...(repositories && repositories.length > 0 ? { worktreeRepositories: repositories } : {}),
+      }),
+    );
+    if (!AsyncResult.isFailure(launched)) await waitForThreadShell(target);
+    flow.setSubmitting(false);
+    if (!stillHere() || !navigation.isFocused()) return;
+    if (AsyncResult.isFailure(launched)) {
+      const error = squashAtomCommandFailure(launched);
+      Dialog.alert(
+        gt`Could not start voice`,
+        errorDisplayMessage(error, m) ?? gt`Could not create a new thread for voice.`,
+      );
+      return;
+    }
+    promptInputRef.current?.blur();
+    promoteComposerDraft(draftKey, scopedThreadKey(target.environmentId, target.threadId));
+    // The composer can unmount when setParams replaces the draft. Start here,
+    // after checking the route, so the arriving thread owns the same call.
+    void voiceMode.start(target);
+    navigation.dispatch(
+      CommonActions.setParams(
+        submittedThreadParams(String(target.environmentId), String(threadId)),
+      ),
+    );
+  }
+
   // Keep the current surface until the local draft selection is ready. Publishing
   // an empty loading surface here flashes between two already-cached threads.
   if (!selectedProject) return null;
@@ -1090,6 +1201,7 @@ export function NewTaskDraftScreen(props: {
           editorRef: promptInputRef,
           sendBlockedReason: setupBlockReason,
           interactionLocked: isComposerInteractionLocked,
+          onStartDraftVoice: handleStartDraftVoice,
         }}
         canOperateThread={canOperate}
         selectedThread={thread}

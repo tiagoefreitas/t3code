@@ -25,7 +25,9 @@ import { getRouter } from "~/router";
 import { buildAskAboutPullRequestHandoff } from "~/components/pullRequest/pullRequestDetail.logic";
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
+import { voiceMode } from "~/voice/voiceMode";
 import {
+  CODEX_PROVIDER,
   ENVIRONMENT_ID,
   PROJECT_ID,
   answerRpc,
@@ -140,6 +142,68 @@ it("a new draft does not load its reserved thread before the server lists it", a
   // A 404 here marks the thread deleted, and the view never loads it once the send creates it.
   expect(threadRequests).toEqual([]);
 });
+
+it.each(["", "Keep this unsent"])(
+  "a new draft shows dictation and starts a voice conversation without sending %j",
+  async (unsent) => {
+    const options = { providers: [{ ...CODEX_PROVIDER, supportsVoice: true }] };
+    using _environment = installFakeEnvironment([], options);
+    using start = vi.spyOn(voiceMode, "start").mockResolvedValue(undefined);
+    const draftId = DraftId.make("draft-voice-" + unsent.length);
+    const threadId = ThreadId.make("thread-voice-" + unsent.length);
+    const ref = scopeThreadRef(ENVIRONMENT_ID, threadId);
+    const launched = Promise.withResolvers<void>();
+    const calls: OrchestrationV2ThreadLaunchInput[] = [];
+    using _launch = answerRpc(
+      ORCHESTRATION_V2_WS_METHODS.launchThread,
+      (input: OrchestrationV2ThreadLaunchInput) => {
+        calls.push(input);
+        return Effect.promise(() => launched.promise).pipe(Effect.as({ threadId }));
+      },
+    );
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    useComposerDraftStore
+      .getState()
+      .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+        threadId,
+        envMode: "local",
+        workspaceExplicit: true,
+      });
+    const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    const editor = page.getByTestId("composer-editor");
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+    const waveform = page.getByRole("button", { name: "Start voice conversation" });
+    const mic = page.getByRole("button", { name: /Start voice input|Set up dictation/ });
+    await expect.element(waveform).toBeVisible();
+    await expect.element(waveform).toBeEnabled();
+    await expect.element(mic).toBeVisible();
+    await expect.element(mic).toBeEnabled();
+    if (unsent) {
+      await userEvent.click(editor);
+      await insertText(unsent);
+    }
+    await userEvent.click(waveform);
+    await userEvent.click(waveform);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ threadId, projectId: PROJECT_ID, creationSource: "web" });
+    expect(calls[0]).not.toHaveProperty("initialMessage");
+    expect(calls[0]).not.toHaveProperty("reuseExistingThread");
+    expect(start).not.toHaveBeenCalled();
+    using _created = installFakeEnvironment([threadWithHistory(threadId, 0)], options);
+    launched.resolve();
+    await vi.waitFor(() => expect(start).toHaveBeenCalledExactlyOnceWith(ref));
+    await vi.waitFor(() => expect(router.state.location.pathname).toContain(threadId));
+    expect(readComposerDraftPrompt(ref)).toBe(unsent);
+    expect(calls).toHaveLength(1);
+    expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+  },
+);
 
 it("a first New worktree send reaches launch while Git status is pending", async () => {
   using _environment = installFakeEnvironment([]);

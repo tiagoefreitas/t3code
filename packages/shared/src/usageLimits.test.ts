@@ -1046,6 +1046,147 @@ describe("pooled account columns", () => {
       `${secondId}-weekly`,
     ]);
   });
+
+  it("merges an unidentified Antigravity Keychain server with the same account on another environment", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const macEnv = EnvironmentId.make("env-mac");
+    const linuxEnv = EnvironmentId.make("env-linux-server");
+    const sharedWindows = [
+      {
+        id: "gemini-5h",
+        kind: "session" as const,
+        label: "Session",
+        usedPercent: 10,
+        resetsAt: "2026-12-19T15:54:23.000Z",
+        windowDurationMins: 300,
+      },
+      {
+        id: "gemini-weekly",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 3,
+        resetsAt: "2026-12-26T10:54:07.000Z",
+        windowDurationMins: 10_080,
+      },
+      {
+        id: "3p-weekly",
+        kind: "weekly" as const,
+        label: "Claude and GPT weekly",
+        usedPercent: 100,
+        resetsAt: "2026-12-25T01:47:52.000Z",
+        windowDurationMins: 10_080,
+      },
+    ];
+    const macProvider = provider({
+      driver: antigravity,
+      instanceId: ProviderInstanceId.make("antigravity"),
+      displayName: "Antigravity",
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google account" },
+      usageLimits: { checkedAt: "2026-12-19T11:30:00.000Z", windows: sharedWindows },
+    });
+    const linuxProvider = provider({
+      driver: antigravity,
+      instanceId: ProviderInstanceId.make("antigravity"),
+      displayName: "Antigravity",
+      auth: {
+        status: "authenticated",
+        type: "oauth-personal",
+        label: "Google account",
+        email: "user@example.com",
+      },
+      usageLimits: { checkedAt: "2026-12-19T11:29:00.000Z", windows: sharedWindows },
+    });
+
+    // Order 1: unidentified Mac first, identified Linux server second
+    const macFirst = collectLimitAccounts(
+      new Map([
+        [
+          macEnv,
+          {
+            entry: { target: { label: "Workstation Mac" } },
+            serverConfig: { providers: [macProvider] },
+          },
+        ],
+        [
+          linuxEnv,
+          {
+            entry: { target: { label: "Linux server" } },
+            serverConfig: { providers: [linuxProvider] },
+          },
+        ],
+      ]),
+    );
+    expect(macFirst).toHaveLength(1);
+    expect(macFirst[0]?.email).toBe("user@example.com");
+    expect(macFirst[0]?.environments.map((e) => e.environmentId)).toEqual([macEnv, linuxEnv]);
+
+    // Order 2: identified Linux server first, unidentified Mac second
+    const linuxFirst = collectLimitAccounts(
+      new Map([
+        [
+          linuxEnv,
+          {
+            entry: { target: { label: "Linux server" } },
+            serverConfig: { providers: [linuxProvider] },
+          },
+        ],
+        [
+          macEnv,
+          {
+            entry: { target: { label: "Workstation Mac" } },
+            serverConfig: { providers: [macProvider] },
+          },
+        ],
+      ]),
+    );
+    expect(linuxFirst).toHaveLength(1);
+    expect(linuxFirst[0]?.email).toBe("user@example.com");
+    expect(linuxFirst[0]?.environments.map((e) => e.environmentId)).toEqual([linuxEnv, macEnv]);
+
+    // Different account with different reset timestamps must stay separate
+    const otherMac = provider({
+      ...macProvider,
+      usageLimits: {
+        checkedAt: "2026-12-19T11:30:00.000Z",
+        windows: sharedWindows.map((w) => ({ ...w, resetsAt: "2026-12-27T00:00:00.000Z" })),
+      },
+    });
+    const distinct = collectLimitAccounts(
+      new Map([
+        [
+          macEnv,
+          { entry: { target: { label: "Other Mac" } }, serverConfig: { providers: [otherMac] } },
+        ],
+        [
+          linuxEnv,
+          {
+            entry: { target: { label: "Linux server" } },
+            serverConfig: { providers: [linuxProvider] },
+          },
+        ],
+      ]),
+    );
+    expect(distinct).toHaveLength(2);
+
+    // Two unidentified environments with identical reset timestamps merge into one account
+    const bothUnidentified = collectLimitAccounts(
+      new Map([
+        [
+          macEnv,
+          { entry: { target: { label: "Mac 1" } }, serverConfig: { providers: [macProvider] } },
+        ],
+        [
+          linuxEnv,
+          { entry: { target: { label: "Mac 2" } }, serverConfig: { providers: [macProvider] } },
+        ],
+      ]),
+    );
+    expect(bothUnidentified).toHaveLength(1);
+    expect(bothUnidentified[0]?.environments.map((e) => e.environmentId)).toEqual([
+      macEnv,
+      linuxEnv,
+    ]);
+  });
 });
 
 describe("/usage-limits", () => {

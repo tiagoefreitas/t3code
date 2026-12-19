@@ -10,7 +10,7 @@ import {
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import type {
   CloudSpeechModelId,
-  CloudSpeechProvider,
+  CloudDictationProvider,
   ClientSettings,
   EnvironmentId,
   EnvironmentSpeechStatus,
@@ -26,6 +26,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { toastManager } from "../components/ui/toast";
 import { chooseRecordingMicrophone } from "./browserMicrophones";
+import { desktopDictationFor } from "../voice/macVoice";
 import {
   createAppleSpeechVoiceInputPlatform,
   createBrowserVoiceInputPlatform,
@@ -88,7 +89,7 @@ type SessionKey = {
   /** Null is Apple Speech, which transcribes on this Mac without an environment. */
   readonly prepared: PreparedConnection | null;
   readonly grantId: string;
-  readonly cloudProvider: CloudSpeechProvider | undefined;
+  readonly cloudProvider: CloudDictationProvider | undefined;
   readonly cloudModel: CloudSpeechModelId | undefined;
 };
 
@@ -200,6 +201,10 @@ export class VoiceInputSession {
       ? createBrowserVoiceInputPlatform({
           ...platformInput,
           prepared: key.prepared,
+          macDictation:
+            key.cloudProvider === "codex"
+              ? desktopDictationFor(key.prepared.environmentId)
+              : undefined,
           cloudProvider: key.cloudProvider,
           cloudModel: key.cloudModel,
           onText: (preview) => {
@@ -466,7 +471,7 @@ export function useRetainedVoiceInputSession(input: {
   readonly prepared: PreparedConnection | null;
   readonly grantId: string | null;
   readonly onDevice?: boolean | undefined;
-  readonly cloudProvider?: CloudSpeechProvider | undefined;
+  readonly cloudProvider?: CloudDictationProvider | undefined;
   readonly cloudModel?: CloudSpeechModelId | undefined;
 }): VoiceInputSession | null {
   const { grantId, cloudProvider, cloudModel } = input;

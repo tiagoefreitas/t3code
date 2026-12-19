@@ -419,7 +419,7 @@ export const VoiceTranscriptionDestination = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("cloud"),
     environmentId: EnvironmentId,
-    provider: Schema.Literals(["openai", "xai", "elevenlabs"]),
+    provider: Schema.Literals(["codex", "openai", "xai", "elevenlabs"]),
   }),
   Schema.Struct({
     kind: Schema.Literal("cloud"),

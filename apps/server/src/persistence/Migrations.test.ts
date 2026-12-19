@@ -1,4 +1,4 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -39,6 +39,27 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("keeps a shared Voice home readable by 6171 and accepts a later index upgrade", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      try {
+        vi.stubEnv("T3CODE_VOICE_SHARED_HOME", "1");
+        yield* runMigrations();
+        assert.strictEqual((yield* history).at(-1)?.[0], 136);
+        assert.deepStrictEqual(yield* runMigrations(), []);
+        vi.stubEnv("T3CODE_VOICE_SHARED_HOME", undefined);
+        assert.deepStrictEqual(yield* runMigrations(), [[137, "EffectClaimIndex"]]);
+        vi.stubEnv("T3CODE_VOICE_SHARED_HOME", "1");
+        assert.deepStrictEqual(yield* runMigrations(), []);
+        assert.strictEqual((yield* history).at(-1)?.[0], 137);
+        yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (138, 'FutureLayout')`;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(runMigrations())));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

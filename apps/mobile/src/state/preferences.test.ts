@@ -29,6 +29,36 @@ import { createMobilePreferencesState } from "./preferences";
 import { useAtomCommand } from "./use-atom-command";
 import * as MobilePreferences from "../persistence/mobile-preferences";
 
+describe("Voice preference transfer", () => {
+  it("accepts portable settings without device state, search history, drafts or unknown fields", () => {
+    const portable = {
+      language: "en",
+      dictationEnabled: true,
+      baseFontSize: 16,
+      usageLimitsShowUsed: false,
+      modelFavorites: [{ provider: "pi", model: "custom/model" }],
+    };
+    expect(
+      MobilePreferences.readVoicePreferencesPatch(
+        JSON.stringify({
+          ...portable,
+          labsWarningAccepted: true,
+          connectDevicesSeenThrough: { one: 100 },
+          microphones: [],
+          threadSearchHistory: ["test"],
+          workspaceSelections: { settings: "voice" },
+          authorization: "discard",
+          themeMode: "invalid",
+        }),
+      ),
+    ).toEqual(portable);
+  });
+  it.each(["", "{", "null", "[]", "true", JSON.stringify({ language: "a".repeat(65537) })])(
+    "ignores empty, malformed and oversized input %#",
+    (raw) => expect(MobilePreferences.readVoicePreferencesPatch(raw)).toEqual({}),
+  );
+});
+
 function makePreferencesState(
   service: Omit<MobilePreferences.MobilePreferencesStore["Service"], "update"> &
     Partial<Pick<MobilePreferences.MobilePreferencesStore["Service"], "update">>,

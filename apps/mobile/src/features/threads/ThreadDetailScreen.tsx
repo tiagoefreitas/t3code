@@ -245,9 +245,11 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
-import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 import { McpServerIconsProvider } from "./McpServerIconsContext";
+import { ComposerVoiceStrip } from "../voice-mode/ComposerVoiceMode";
+import { useVoiceModePhase } from "../voice-mode/useVoiceMode";
+import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 
 export interface ThreadDetailScreenProps {
   readonly draftMode?: {
@@ -261,6 +263,7 @@ export interface ThreadDetailScreenProps {
     readonly editorRef: React.RefObject<ComposerEditorHandle | null>;
     readonly sendBlockedReason: string | null;
     readonly interactionLocked: boolean;
+    readonly onStartDraftVoice?: () => Promise<void>;
   };
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly canOperateThread: boolean;
@@ -1118,6 +1121,8 @@ function ThreadDetailBody(
       { openQuestionCount: activeUserInputRequestId === null ? 0 : 1 },
       messages,
     ) !== null;
+  const voiceTarget = { environmentId: props.environmentId, threadId: props.selectedThread.id };
+  const voiceLiveHere = useVoiceModePhase(voiceTarget) !== "idle";
   const [usageLimitsPanel, setUsageLimitsPanel] = useState<{
     readonly key: string;
     readonly threadKey: string;
@@ -2081,6 +2086,9 @@ function ThreadDetailBody(
                   </ComposerPanels>
                 </View>
 
+                {/* The composer below hides for a question card; keep a live
+                voice conversation's mute and stop controls reachable. */}
+                {activeUserInputRequestId !== null && voiceLiveHere ? <ComposerVoiceStrip /> : null}
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
                   {isProviderSubagent ? (
                     <View
@@ -2216,6 +2224,9 @@ function ThreadDetailBody(
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
                         onSendMessage={handleSendMessage}
+                        {...(props.draftMode?.onStartDraftVoice === undefined
+                          ? {}
+                          : { onStartDraftVoice: props.draftMode.onStartDraftVoice })}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}
                         onHeightChange={handleComposerHeightChange}

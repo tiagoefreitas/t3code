@@ -2,6 +2,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { environmentSession } from "../../state/session";
 import { chooseVoiceDestination, voiceGrantAtom, voiceRouteAtom } from "./voiceDestination";
 import { readVoiceGrant } from "./voiceGrantStorage";
 
@@ -12,9 +13,15 @@ const mocks = vi.hoisted(() => ({
   markerWrite: vi.fn<(id: string) => void>(),
   probe: vi.fn(),
   fetch: vi.fn<typeof fetch>(),
+  onMac: vi.fn(),
 }));
+vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
+vi.mock("../voice-mode/macVoice", () => ({ transcribeOnMac: mocks.onMac }));
 vi.mock("expo", () => ({
-  requireOptionalNativeModule: () => ({ decodeRecording: async () => new Uint8Array([0, 0]) }),
+  requireOptionalNativeModule: (name: string) =>
+    name === "T3NativeControls"
+      ? { macVoiceEnvironment: () => "stock-mac" }
+      : { decodeRecording: async () => new Uint8Array([0, 0]) },
 }));
 vi.mock("expo/fetch", () => ({ fetch: mocks.fetch }));
 vi.mock("expo-file-system", () => ({
@@ -42,13 +49,33 @@ vi.mock("../../connection/runtime", async () => ({
 }));
 vi.mock("../../state/presentation", () => ({
   environmentPresentations: {
+    providersByEnvironmentAtom: Atom.make(
+      new Map(
+        ["stock-mac", "old"].map((id) => [
+          id,
+          [
+            {
+              instanceId: "codex",
+              driver: "codex",
+              enabled: true,
+              installed: true,
+              supportsVoice: false,
+            },
+          ],
+        ]),
+      ),
+    ),
     presentationAtom: Atom.family((id: string) => {
       mocks.probe(id);
       return Atom.make({
         connection: { phase: id === "offline" ? "offline" : "connected" },
         serverConfig: {
           environment: {
-            capabilities: { voiceTranscription: true, cloudVoiceTranscription: true },
+            capabilities: {
+              voiceTranscription: true,
+              cloudVoiceTranscription: true,
+              codexSubscriptionDictation: id !== "old" && id !== "stock-mac",
+            },
           },
         },
       });
@@ -70,7 +97,8 @@ vi.mock("../../state/session", async () => {
       ),
       sessionStateAtom: Atom.family((_id: string) => Atom.make(true)),
     },
-    sessionHasScope: () => true,
+    sessionHasScope: (permitted: boolean, scope: string) =>
+      !scope.startsWith("terminal:") || permitted,
   };
 });
 
@@ -228,5 +256,86 @@ it("keeps local as the default and never reuses consent for an offline or resele
   } finally {
     unmount();
     appAtomRegistry.reset();
+  }
+});
+
+it("requires a subscription grant and never reuses a recording after the user switches back", async () => {
+  const unmount = appAtomRegistry.mount(voiceRouteAtom);
+  const options = { signal: new AbortController().signal };
+  const host = EnvironmentId.make("my-server");
+  mocks.fetch.mockReset();
+  try {
+    chooseVoiceDestination(EnvironmentId.make("old"), "codex");
+    expect(appAtomRegistry.get(voiceRouteAtom)).toEqual({ transcriber: null });
+    chooseVoiceDestination(host, "codex");
+    const transcriber = appAtomRegistry.get(voiceRouteAtom)!.transcriber!;
+    mocks.fetch.mockResolvedValueOnce(Response.json({ openai: true, xai: false }));
+    const missing = await transcriber.prepare(options);
+    await expect(missing.start?.("file:///example.m4a", options)).rejects.toMatchObject({
+      code: "unavailable",
+      message: expect.stringContaining("Sign in with ChatGPT"),
+    });
+    const ready = () => Response.json({ openai: false, xai: false, codexSubscription: true });
+    mocks.fetch
+      .mockResolvedValueOnce(ready())
+      .mockResolvedValueOnce(Response.json({ text: "Olá, good morning." }));
+    const recording = await transcriber.prepare(options);
+    expect(recording.locale).toBe("auto");
+    await expect(recording.transcribe("file:///example.m4a", options)).resolves.toBe(
+      "Olá, good morning.",
+    );
+    mocks.fetch.mockResolvedValueOnce(ready());
+    const stale = await transcriber.prepare(options);
+    await stale.start?.("file:///example.m4a", options);
+    chooseVoiceDestination(null);
+    expect(appAtomRegistry.get(voiceRouteAtom)).toBeNull();
+    await expect(stale.transcribe("file:///example.m4a", options)).rejects.toThrow(
+      "Your transcription choice changed.",
+    );
+    expect(mocks.fetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/api/voice/cloud/keys",
+      "/api/voice/cloud/keys",
+      "/api/voice/cloud/codex/transcribe",
+      "/api/voice/cloud/keys",
+    ]);
+  } finally {
+    unmount();
+    appAtomRegistry.reset();
+    mocks.fetch.mockReset();
+  }
+});
+
+it("uses the Mac helper only for the pinned server and stops when terminal access changes", async () => {
+  const unmount = appAtomRegistry.mount(voiceRouteAtom);
+  const mac = EnvironmentId.make("stock-mac");
+  const permissions = environmentSession.sessionStateAtom(mac) as unknown as Atom.Writable<boolean>;
+  const options = { signal: new AbortController().signal };
+  mocks.fetch.mockReset();
+  mocks.onMac.mockResolvedValueOnce("Olá, welcome back.");
+  try {
+    chooseVoiceDestination(EnvironmentId.make("old"), "codex");
+    expect(appAtomRegistry.get(voiceRouteAtom)).toEqual({ transcriber: null });
+    chooseVoiceDestination(mac, "codex");
+    const transcriber = appAtomRegistry.get(voiceRouteAtom)!.transcriber!;
+    const recording = await transcriber.prepare(options);
+    expect(recording.locale).toBe("auto");
+    await expect(recording.transcribe("file:///example.m4a", options)).resolves.toBe(
+      "Olá, welcome back.",
+    );
+    expect(mocks.onMac).toHaveBeenCalledOnce();
+    expect(mocks.onMac.mock.calls[0]?.[0]).toBe(mac);
+    const stale = await transcriber.prepare(options);
+    appAtomRegistry.set(permissions, false);
+    expect(appAtomRegistry.get(voiceRouteAtom)).toEqual({ transcriber: null });
+    await expect(stale.transcribe("file:///example.m4a", options)).rejects.toThrow(
+      "Your transcription choice changed.",
+    );
+    expect(mocks.onMac).toHaveBeenCalledOnce();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  } finally {
+    unmount();
+    appAtomRegistry.reset();
+    mocks.fetch.mockReset();
+    mocks.onMac.mockReset();
   }
 });

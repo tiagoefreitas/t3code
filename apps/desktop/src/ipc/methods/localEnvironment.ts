@@ -1,9 +1,11 @@
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import * as DesktopLifecycle from "../../app/DesktopLifecycle.ts";
+import * as DesktopState from "../../app/DesktopState.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
 import * as IpcChannels from "../channels.ts";
 import { makeIpcMethod, makeSyncIpcMethod } from "../DesktopIpc.ts";
@@ -13,6 +15,7 @@ export const getLocalEnvironmentEnabled = makeSyncIpcMethod({
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.localEnvironment.getEnabled")(function* () {
     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+    if (yield* Ref.get((yield* DesktopState.DesktopState).usingPairedHost)) return false;
     return (yield* appSettings.get).localEnvironmentEnabled;
   }),
 });

@@ -1,6 +1,11 @@
-import { cloudSpeechLanguages, effectiveSpeechLanguage } from "@t3tools/shared/speech";
 import {
-  requireCloudSpeechKey,
+  cloudSpeechLanguages,
+  effectiveSpeechLanguage,
+  encodeSpeechPcm16,
+} from "@t3tools/shared/speech";
+import type { makeMacDictation } from "@t3tools/client-runtime/voice-mode";
+import {
+  requireCloudDictation,
   transcribeCloudPcm,
   getEnvironmentSpeechStatus,
   getEnvironmentSpeechStreamUrl,
@@ -17,7 +22,7 @@ import type {
   SpeechStreamText,
   EnvironmentSpeechStatus,
 } from "@t3tools/contracts";
-import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts";
+import type { CloudSpeechModelId, CloudDictationProvider } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
@@ -30,7 +35,8 @@ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 
 export function createBrowserVoiceInputPlatform(input: {
   readonly prepared: PreparedConnection;
-  readonly cloudProvider?: CloudSpeechProvider | undefined;
+  readonly macDictation?: ReturnType<typeof makeMacDictation> | undefined;
+  readonly cloudProvider?: CloudDictationProvider | undefined;
   /** The exact OpenRouter model the grant names; required with that provider. */
   readonly cloudModel?: CloudSpeechModelId | undefined;
   readonly hasAudioConsent: () => boolean;
@@ -55,6 +61,17 @@ export function createBrowserVoiceInputPlatform(input: {
       try {
         const response = await fetch(uri, { signal: transcriptionSignal });
         const pcm = new Uint8Array(await response.arrayBuffer());
+        if (input.cloudProvider === "codex" && input.macDictation) {
+          throwIfVoiceTranscriptionAborted(transcriptionSignal);
+          const text = await input.macDictation(
+            input.prepared.environmentId,
+            encodeSpeechPcm16(new Float32Array(pcm.buffer)),
+            transcriptionSignal,
+            input.hasAudioConsent,
+          );
+          throwIfVoiceTranscriptionAborted(transcriptionSignal);
+          return text;
+        }
         const result = await runEnvironmentSpeech(
           input.cloudProvider
             ? transcribeCloudPcm(
@@ -91,13 +108,18 @@ export function createBrowserVoiceInputPlatform(input: {
           code: "unavailable",
           message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
         });
-      await runEnvironmentSpeech(
-        requireCloudSpeechKey(input.prepared, input.cloudProvider),
-        options,
-      );
+      if (input.cloudProvider !== "codex" || !input.macDictation) {
+        await runEnvironmentSpeech(
+          requireCloudDictation(input.prepared, input.cloudProvider),
+          options,
+        );
+      }
       throwIfVoiceTranscriptionAborted(options.signal);
       return {
-        locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
+        locale:
+          input.cloudProvider === "codex"
+            ? "auto"
+            : effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
         transcribe: transcribeRecording,
       };
     }

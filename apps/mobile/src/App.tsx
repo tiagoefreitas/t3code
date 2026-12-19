@@ -4,6 +4,11 @@ import { installThreadOutboxDelivery } from "./state/threadOutboxDelivery";
 import * as Linking from "expo-linking";
 import * as SplashScreen from "expo-splash-screen";
 import { requireNativeModule } from "expo";
+import { EnvironmentId } from "@t3tools/contracts";
+import {
+  pairEnvironment,
+  setPendingConnectionError,
+} from "./state/use-remote-environment-registry";
 import { useLocale } from "gt-react-native";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AppState, Platform, StatusBar } from "react-native";
@@ -54,6 +59,9 @@ import { RootStack, rootPathnameFromState, workspaceLocationFromState } from "./
 import { I18nProvider } from "./i18n/I18nProvider";
 import { DEFAULT_LOCALE } from "./i18n/locales";
 import { appAtomRegistry } from "./state/atom-registry";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { readVoicePreferencesPatch } from "./persistence/mobile-preferences";
+import { saveMobilePreferences } from "./state/preferences";
 import { subscribeComposerDraftModelReconciliation } from "./state/use-composer-drafts";
 import { environmentThreadShells, foregroundReturnsAtom, threadEnvironment } from "./state/threads";
 import { environmentShell, shellCachesReadAtom } from "./state/shell";
@@ -206,7 +214,27 @@ function handleNavigationStateChange(state: NavigationState | undefined): void {
   pruneIncomingShareImports(state);
 }
 
+let checkedLocalInstall = false;
 function handleNavigationReady(): void {
+  if (!checkedLocalInstall && Platform.OS === "ios") {
+    checkedLocalInstall = true;
+    const controls = requireNativeModule<{
+      takeLocalVoicePairing?: () => { pairingUrl: string; environmentId: string } | null;
+      takeLocalVoicePreferences?: () => string | null;
+    }>("T3NativeControls");
+    const patch = readVoicePreferencesPatch(controls.takeLocalVoicePreferences?.() ?? "");
+    if (Object.keys(patch).length > 0) {
+      void runAtomCommand(appAtomRegistry, saveMobilePreferences, patch);
+    }
+    const pairing = controls.takeLocalVoicePairing?.();
+    if (pairing) {
+      void pairEnvironment(pairing.pairingUrl, EnvironmentId.make(pairing.environmentId)).then(
+        (result) => {
+          if (!result.ok && result.error) setPendingConnectionError(result.error);
+        },
+      );
+    }
+  }
   handleNavigationStateChange(rootNavigationRef.getRootState());
   flushRootNavigationQueue();
 }

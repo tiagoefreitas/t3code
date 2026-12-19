@@ -144,7 +144,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const gt = useGT();
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
-  const workspaceMissing = useMissingWorkspace(useQuietThreadShell(target)) !== null;
+  const threadShell = useQuietThreadShell(target);
+  const serverConfig = useAtomValue(serverEnvironment.configValueAtom(target.environmentId));
+  const workspaceMissing = useMissingWorkspace(threadShell) !== null;
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -157,18 +159,77 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun, "promote queued message");
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, "remove queued message");
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun, "reorder queued message");
+  const editQueued = useAtomCommand(threadEnvironment.editQueuedRun, "update queued message");
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue, "resume queue");
   const resumeHeldQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
     reportFailure: false,
   });
   const [resuming, setResuming] = useState(false);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
   const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
   const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
+  const providerLabel = (instanceId: string | undefined): string => {
+    if (!instanceId) return gt`current model`;
+    return (
+      serverConfig?.providers.find((provider) => provider.instanceId === instanceId)?.displayName ??
+      instanceId
+    );
+  };
+  const mismatchedQueuedRuns = queuedRuns.filter(
+    (entry) =>
+      entry.pinnedProviderInstanceId !== undefined &&
+      entry.context?.guest === undefined &&
+      entry.message?.delegatedCompletion === undefined &&
+      entry.message?.notification === undefined,
+  );
+  const hasUsageLimitBlockedMismatch = mismatchedQueuedRuns.some(
+    (entry) => entry.usageLimitBlocked === true,
+  );
+  const currentModelSelection = threadShell?.modelSelection ?? null;
+  const currentProviderLabel = providerLabel(currentModelSelection?.instanceId);
+  const switchMismatchedToCurrentModel = async () => {
+    if (!currentModelSelection || mismatchedQueuedRuns.length === 0 || busyRef.current) return;
+    busyRef.current = true;
+    setSwitchingProvider(true);
+    void Haptics.selectionAsync();
+    let switchedAny = false;
+    let firstFailure: unknown = null;
+    for (const entry of mismatchedQueuedRuns) {
+      const result = await editQueued({
+        ...target,
+        input: {
+          threadId: target.threadId,
+          runId: entry.run.id,
+          text: entry.message?.text ?? entry.text,
+          modelSelection: currentModelSelection,
+        },
+      });
+      if (result._tag === "Success") {
+        switchedAny = true;
+      } else if (!isAtomCommandInterrupted(result) && firstFailure === null) {
+        firstFailure = squashAtomCommandFailure(result);
+      }
+    }
+    if (switchedAny && workflow?.canSendNow && !workspaceMissing) {
+      await resumeHeldQueue({
+        ...target,
+        input: { threadId: target.threadId },
+      });
+    }
+    busyRef.current = false;
+    setSwitchingProvider(false);
+    if (firstFailure !== null) {
+      Dialog.alert(
+        m(msg("Could not save the queued message")),
+        errorDisplayMessage(firstFailure, m) ?? m(msg("Try again.")),
+      );
+    }
+  };
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -292,6 +353,20 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           />
         </View>
       ) : null}
+      {canOperate && currentModelSelection !== null && mismatchedQueuedRuns.length > 0 ? (
+        <View className="gap-2 border-b border-border px-5 py-3">
+          <Text className="text-sm text-foreground-muted">
+            {hasUsageLimitBlockedMismatch
+              ? gt`Waiting on another provider's usage limit. Switch queued messages to ${{ provider: currentProviderLabel }} to send them.`
+              : gt`Pinned to another provider instead of ${{ provider: currentProviderLabel }}.`}
+          </Text>
+          <Button
+            label={gt`Use ${{ provider: currentProviderLabel }}`}
+            disabled={workspaceMissing || switchingProvider || resuming || busyRunId !== null}
+            onPress={() => void switchMismatchedToCurrentModel()}
+          />
+        </View>
+      ) : null}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="px-5 py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
       ) : null}
@@ -300,141 +375,166 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           <T>No messages waiting in this queue.</T>
         </Text>
       ) : null}
-      {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
-        const controls = resolveThreadQueueRowControls({
-          busy: busyRunId !== null,
-          canPromoteToSteer:
-            !workspaceMissing &&
-            (workflow?.canPromoteToSteer ?? false) &&
-            !queuedRuns[index]!.stopBlocksPromotion &&
-            (!queuedRuns[index]!.startsOwnTurn || workflow?.promoteSkipsCompaction === true),
-          canSendNow: !workspaceMissing && workflow?.canSendNow === true,
-          editBlocked: editBlockedReason !== null,
-          isEditing: editing?.runId === run.id,
-          isGuestMessage: context?.guest !== undefined,
-          text,
-        });
-        const title =
-          controls.displayText || (attachments.length > 0 ? gt`Attachments` : gt`Queued message`);
-        return (
-          <View key={run.id} className="flex-row items-center bg-sheet">
-            <QueueRowSwipeable
-              enabled={busyRunId === null && controls.canDismiss}
-              background={theme["--color-sheet"]}
-              onRemove={() => void act(run.id, "remove")}
-            >
-              <View className="mx-5 flex-row items-center border-b border-border">
-                <Menu
-                  accessibilityLabel={gt`Actions for queued message ${{ number: index + 1 }}`}
-                  shouldOpenOnLongPress
-                  style={{ flex: 1 }}
-                  actions={[
-                    ...(workflow?.canPromoteToSteer || workflow?.canSendNow
-                      ? [
-                          {
-                            id: "steer",
-                            title: gt`Send now`,
-                            attributes: { disabled: !controls.canSend },
-                            image: "arrow.up",
-                          },
-                        ]
-                      : []),
-                    ...movesFor(index).map(({ id, title, beforeRunId }) => ({
-                      id,
-                      title,
-                      image: id === "moveUp" ? "chevron.up" : "chevron.down",
-                      attributes: {
-                        disabled: resuming || busyRunId !== null || beforeRunId === undefined,
+      {queuedRuns.map(
+        (
+          { run, text, attachments, context, message, pinnedProviderInstanceId, usageLimitBlocked },
+          index,
+        ) => {
+          const targetProviderName = providerLabel(
+            pinnedProviderInstanceId ?? run.modelSelection?.instanceId ?? run.providerInstanceId,
+          );
+          const providerNote = usageLimitBlocked
+            ? gt`Waiting on ${{ provider: targetProviderName }} limit`
+            : pinnedProviderInstanceId !== undefined
+              ? gt`Pinned to ${{ provider: targetProviderName }}`
+              : null;
+          const controls = resolveThreadQueueRowControls({
+            busy: busyRunId !== null,
+            canPromoteToSteer:
+              !workspaceMissing &&
+              (workflow?.canPromoteToSteer ?? false) &&
+              !queuedRuns[index]!.stopBlocksPromotion &&
+              (!queuedRuns[index]!.startsOwnTurn || workflow?.promoteSkipsCompaction === true),
+            canSendNow: !workspaceMissing && workflow?.canSendNow === true,
+            editBlocked: editBlockedReason !== null,
+            isEditing: editing?.runId === run.id,
+            isGuestMessage: context?.guest !== undefined,
+            text,
+          });
+          const title =
+            controls.displayText || (attachments.length > 0 ? gt`Attachments` : gt`Queued message`);
+          return (
+            <View key={run.id} className="flex-row items-center bg-sheet">
+              <QueueRowSwipeable
+                enabled={busyRunId === null && controls.canDismiss}
+                background={theme["--color-sheet"]}
+                onRemove={() => void act(run.id, "remove")}
+              >
+                <View className="mx-5 flex-row items-center border-b border-border">
+                  <Menu
+                    accessibilityLabel={gt`Actions for queued message ${{ number: index + 1 }}`}
+                    shouldOpenOnLongPress
+                    style={{ flex: 1 }}
+                    actions={[
+                      ...(workflow?.canPromoteToSteer || workflow?.canSendNow
+                        ? [
+                            {
+                              id: "steer",
+                              title: gt`Send now`,
+                              attributes: { disabled: !controls.canSend },
+                              image: "arrow.up",
+                            },
+                          ]
+                        : []),
+                      ...movesFor(index).map(({ id, title, beforeRunId }) => ({
+                        id,
+                        title,
+                        image: id === "moveUp" ? "chevron.up" : "chevron.down",
+                        attributes: {
+                          disabled: resuming || busyRunId !== null || beforeRunId === undefined,
+                        },
+                      })),
+                      {
+                        id: "edit",
+                        title: gt({ context: "verb, menu action" })`Edit`,
+                        attributes: { disabled: !controls.canEdit },
+                        image: "pencil",
                       },
-                    })),
-                    {
-                      id: "edit",
-                      title: gt({ context: "verb, menu action" })`Edit`,
-                      attributes: { disabled: !controls.canEdit },
-                      image: "pencil",
-                    },
-                    {
-                      id: "remove",
-                      title: gt({ context: "verb, menu action" })`Remove`,
-                      attributes: { disabled: !controls.canDismiss, destructive: true },
-                    },
-                  ]}
-                  onPressAction={({ nativeEvent }) =>
-                    void act(run.id, nativeEvent.event as QueueAction)
-                  }
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={title}
-                    accessibilityHint={
-                      controls.canEdit
-                        ? gt`Opens this message in the composer for editing`
-                        : (editBlockedReason ?? undefined)
+                      {
+                        id: "remove",
+                        title: gt({ context: "verb, menu action" })`Remove`,
+                        attributes: { disabled: !controls.canDismiss, destructive: true },
+                      },
+                    ]}
+                    onPressAction={({ nativeEvent }) =>
+                      void act(run.id, nativeEvent.event as QueueAction)
                     }
-                    disabled={!controls.canEdit}
-                    onPress={() => void act(run.id, "edit")}
-                    className="min-h-14 flex-row items-center gap-2.5 py-2.5 active:opacity-70"
                   >
-                    <QueueAttachmentThumbnails
-                      environmentId={target.environmentId}
-                      attachments={attachments}
-                      onPressPreview={setPreviewFile}
-                    />
-                    <View className="min-w-0 flex-1 gap-0.5">
-                      {message ? (
-                        <QueuedRunSender environmentId={target.environmentId} message={message} />
-                      ) : null}
-                      <Text
-                        className={
-                          controls.isEditing
-                            ? "text-sm text-foreground-muted"
-                            : "text-sm text-foreground"
-                        }
-                        numberOfLines={1}
-                      >
-                        {context?.guest === undefined ? null : (
-                          <Text className="font-t3-medium text-adaptive-fuchsia-600-300">
-                            {`${context.guest.name}  `}
-                          </Text>
-                        )}
-                        {title}
-                      </Text>
-                    </View>
-                    {controls.isEditing ? (
-                      <Text className="shrink-0 text-2xs uppercase tracking-wide text-primary">
-                        {gt({
-                          context: "status badge on the queued message being edited",
-                        })`Editing`}
-                      </Text>
-                    ) : null}
-                  </Pressable>
-                </Menu>
-                {workflow?.canPromoteToSteer || workflow?.canSendNow ? (
-                  // Outside the edit row and full row height, so a near miss never opens the editor.
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={gt`Send now, queued message ${{ number: index + 1 }}`}
-                    disabled={!controls.canSend}
-                    onPress={() => void act(run.id, "steer")}
-                    className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"
-                  >
-                    <View className="min-h-9 flex-row items-center gap-1.5 rounded-full bg-primary px-4">
-                      <SymbolView
-                        name="arrow.up"
-                        size={13}
-                        tintColorClassName="accent-primary-foreground"
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={title}
+                      accessibilityHint={
+                        controls.canEdit
+                          ? gt`Opens this message in the composer for editing`
+                          : (editBlockedReason ?? undefined)
+                      }
+                      disabled={!controls.canEdit}
+                      onPress={() => void act(run.id, "edit")}
+                      className="min-h-14 flex-row items-center gap-2.5 py-2.5 active:opacity-70"
+                    >
+                      <QueueAttachmentThumbnails
+                        environmentId={target.environmentId}
+                        attachments={attachments}
+                        onPressPreview={setPreviewFile}
                       />
-                      <Text className="font-t3-medium text-sm text-primary-foreground">
-                        <T>Send now</T>
-                      </Text>
-                    </View>
-                  </Pressable>
-                ) : null}
-              </View>
-            </QueueRowSwipeable>
-          </View>
-        );
-      })}
+                      <View className="min-w-0 flex-1 gap-0.5">
+                        {message ? (
+                          <QueuedRunSender environmentId={target.environmentId} message={message} />
+                        ) : null}
+                        <Text
+                          className={
+                            controls.isEditing
+                              ? "text-sm text-foreground-muted"
+                              : "text-sm text-foreground"
+                          }
+                          numberOfLines={1}
+                        >
+                          {context?.guest === undefined ? null : (
+                            <Text className="font-t3-medium text-adaptive-fuchsia-600-300">
+                              {`${context.guest.name}  `}
+                            </Text>
+                          )}
+                          {title}
+                        </Text>
+                        {providerNote !== null ? (
+                          <Text
+                            numberOfLines={1}
+                            className={
+                              usageLimitBlocked
+                                ? "text-2xs font-t3-medium text-warning"
+                                : "text-2xs text-foreground-muted"
+                            }
+                          >
+                            {providerNote}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {controls.isEditing ? (
+                        <Text className="shrink-0 text-2xs uppercase tracking-wide text-primary">
+                          {gt({
+                            context: "status badge on the queued message being edited",
+                          })`Editing`}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  </Menu>
+                  {workflow?.canPromoteToSteer || workflow?.canSendNow ? (
+                    // Outside the edit row and full row height, so a near miss never opens the editor.
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Send now, queued message ${{ number: index + 1 }}`}
+                      disabled={!controls.canSend}
+                      onPress={() => void act(run.id, "steer")}
+                      className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"
+                    >
+                      <View className="min-h-9 flex-row items-center gap-1.5 rounded-full bg-primary px-4">
+                        <SymbolView
+                          name="arrow.up"
+                          size={13}
+                          tintColorClassName="accent-primary-foreground"
+                        />
+                        <Text className="font-t3-medium text-sm text-primary-foreground">
+                          <T>Send now</T>
+                        </Text>
+                      </View>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </QueueRowSwipeable>
+            </View>
+          );
+        },
+      )}
     </ScrollView>
   );
 

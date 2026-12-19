@@ -4,16 +4,17 @@ import { m } from "../../i18n/messages";
 import {
   AuthOrchestrationOperateScope,
   type CloudSpeechModelId,
-  type CloudSpeechProvider,
+  type CloudDictationProvider,
   type EnvironmentId,
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   type VoiceTranscriptionDestination,
 } from "@t3tools/contracts";
 import {
   getEnvironmentSpeechModels,
+  codexDictationReady,
   getCloudSpeechKeys,
   getCloudSpeechModels,
-  requireCloudSpeechKey,
+  requireCloudDictation,
   transcribeCloudPcm,
   getEnvironmentSpeechStatus,
   prewarmEnvironmentSpeech,
@@ -34,6 +35,16 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentSession, sessionHasScope } from "../../state/session";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { uuidv4 } from "../../lib/uuid";
+import { transcribeDirectCodex } from "@t3tools/client-runtime/voice-mode";
+import {
+  directCodexDictationAtom,
+  directCodexFetch,
+  directCodexSignedInAtom,
+  getValidDirectCodexTokens,
+  setDirectCodexDictationEnabled,
+} from "../voice-mode/directCodexAuth";
+import { macVoiceEnabledAtom } from "../voice-mode/macVoiceAccess";
+import { transcribeOnMac } from "../voice-mode/macVoice";
 import { createEnvironmentTranscriber } from "./environmentTranscriber";
 import { readVoiceGrant, writeVoiceGrant, type VoiceGrant } from "./voiceGrantStorage";
 
@@ -51,7 +62,7 @@ type CloudDestination = Extract<VoiceTranscriptionDestination, { kind: "cloud" }
 /** OpenRouter has no default model, so a cloud choice without one is no choice at all. */
 function cloudVoiceDestination(
   environmentId: EnvironmentId,
-  provider: CloudSpeechProvider,
+  provider: CloudDictationProvider,
   model?: CloudSpeechModelId,
 ): CloudDestination | null {
   if (provider === "openrouter")
@@ -61,12 +72,15 @@ function cloudVoiceDestination(
 
 export function chooseVoiceDestination(
   environmentId: EnvironmentId | null,
-  provider?: CloudSpeechProvider,
+  provider?: CloudDictationProvider,
   model?: CloudSpeechModelId,
 ) {
   choiceRevision++;
   // A failed change must not leave the old destination armed in this session.
   appAtomRegistry.set(choice, null);
+  if (appAtomRegistry.get(directCodexDictationAtom)) {
+    setDirectCodexDictationEnabled(false);
+  }
   const destination: VoiceTranscriptionDestination | null =
     environmentId === null
       ? null
@@ -78,9 +92,16 @@ export function chooseVoiceDestination(
   appAtomRegistry.set(choice, grant);
 }
 
+export function chooseDirectCodexDictation() {
+  choiceRevision++;
+  appAtomRegistry.set(choice, null);
+  writeVoiceGrant(null);
+  setDirectCodexDictationEnabled(true);
+}
+
 export function pendingCloudVoiceChoice(
   id: EnvironmentId,
-  provider: CloudSpeechProvider,
+  provider: CloudDictationProvider,
   model?: CloudSpeechModelId,
 ) {
   const revision = ++choiceRevision;
@@ -94,14 +115,17 @@ const native = requireOptionalNativeModule<{
 }>("T3VoiceTranscription");
 export const hasEnvironmentVoiceCapture = typeof native?.decodeRecording === "function";
 
-const voiceConnections = (capability: "voiceTranscription" | "cloudVoiceTranscription") =>
+const voiceConnections = (
+  capability: "voiceTranscription" | "cloudVoiceTranscription" | "codexSubscriptionDictation",
+) =>
   Atom.family((id: EnvironmentId) =>
     Atom.make((get) => {
       const environment = get(environmentPresentations.presentationAtom(id));
       if (
         !hasEnvironmentVoiceCapture ||
         environment?.connection.phase !== "connected" ||
-        !environment.serverConfig?.environment.capabilities[capability] ||
+        (!environment.serverConfig?.environment.capabilities[capability] &&
+          !(capability === "codexSubscriptionDictation" && get(macVoiceEnabledAtom(id)))) ||
         !sessionHasScope(
           get(environmentSession.sessionStateAtom(id)),
           AuthOrchestrationOperateScope,
@@ -113,6 +137,15 @@ const voiceConnections = (capability: "voiceTranscription" | "cloudVoiceTranscri
   );
 export const voiceConnectionAtom = voiceConnections("voiceTranscription");
 export const cloudVoiceConnectionAtom = voiceConnections("cloudVoiceTranscription");
+export const codexVoiceConnectionAtom = voiceConnections("codexSubscriptionDictation");
+export const codexVoiceReadyAtom = Atom.family((id: EnvironmentId) =>
+  Atom.make(
+    (get) =>
+      get(codexVoiceConnectionAtom(id)) !== null &&
+      (get(macVoiceEnabledAtom(id)) ||
+        codexDictationReady(get(environmentPresentations.providersByEnvironmentAtom).get(id))),
+  ),
+);
 
 // React Native's XMLHttpRequest fetch follows redirects. Expo's native transport honors redirect: "error".
 export function runSpeech<A, E>(
@@ -160,15 +193,17 @@ export function prewarmVoiceDestination(prepared: PreparedConnection, canStart: 
 function environmentTranscriber(
   prepared: PreparedConnection,
   canSend: () => boolean,
-  cloud?: CloudDestination,
+  cloud: CloudDestination | undefined,
+  useMac: boolean,
 ) {
   const provider = cloud?.provider;
   const model = cloud?.provider === "openrouter" ? cloud.model : undefined;
   return createEnvironmentTranscriber({
     canSend,
     prepare: async (signal) => {
+      if (useMac) return "auto";
       if (provider) {
-        await runSpeech(requireCloudSpeechKey(prepared, provider), signal, canSend);
+        await runSpeech(requireCloudDictation(prepared, provider), signal, canSend);
         return "auto";
       }
       const status = await runSpeech(getEnvironmentSpeechStatus(prepared), signal, canSend);
@@ -202,27 +237,29 @@ function environmentTranscriber(
       return native.decodeRecording(uri);
     },
     upload: async (pcm, signal) =>
-      (
-        await runSpeech(
-          provider
-            ? transcribeCloudPcm(
-                prepared,
-                provider,
-                pcm,
-                DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-                canSend,
-                model,
-              )
-            : transcribeEnvironmentPcm(
-                prepared,
-                pcm,
-                DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-                canSend,
-              ),
-          signal,
-          canSend,
-        )
-      ).text,
+      useMac && cloud?.provider === "codex"
+        ? transcribeOnMac(cloud.environmentId, pcm.s16le, signal, canSend)
+        : (
+            await runSpeech(
+              provider
+                ? transcribeCloudPcm(
+                    prepared,
+                    provider,
+                    pcm,
+                    DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+                    canSend,
+                    model,
+                  )
+                : transcribeEnvironmentPcm(
+                    prepared,
+                    pcm,
+                    DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+                    canSend,
+                  ),
+              signal,
+              canSend,
+            )
+          ).text,
   });
 }
 
@@ -264,23 +301,73 @@ export const voiceSpeechBenchmarksAtom = Atom.family((id: EnvironmentId) =>
   speechAtom(id, (prepared) => getEnvironmentSpeechModels(prepared, true)),
 );
 
-// null selects on-device; a grant with no usable transcriber must never fall back.
+function directCodexTranscriber(canSend: () => boolean) {
+  return createEnvironmentTranscriber({
+    canSend,
+    prepare: async () => "auto",
+    decode: (uri) => {
+      if (!native?.decodeRecording)
+        throw new VoiceTranscriptionError({
+          code: "unavailable",
+          message: m(msg("Update T3 Code to transcribe with Codex.")),
+        });
+      return native.decodeRecording(uri);
+    },
+    upload: async (pcm, signal) =>
+      transcribeDirectCodex(directCodexFetch, getValidDirectCodexTokens, pcm.s16le, signal),
+  });
+}
+
+// null selects on-device; a grant with no usable transcriber must never fall back
+// unless the user signed in to Direct Codex on this device for Codex dictation.
 export const voiceRouteAtom = Atom.make((get) => {
+  const directDictation = get(directCodexDictationAtom);
+  const directSignedIn = get(directCodexSignedInAtom);
+  const registry = get.registry;
+  if (directDictation) {
+    return {
+      transcriber:
+        hasEnvironmentVoiceCapture && directSignedIn
+          ? directCodexTranscriber(
+              () => registry.get(directCodexDictationAtom) && registry.get(directCodexSignedInAtom),
+            )
+          : null,
+    };
+  }
   const grant = get(voiceGrantAtom);
   if (!grant) return null;
   const cloud = grant.destination.kind === "cloud" ? grant.destination : undefined;
-  const connectionAtom = (cloud ? cloudVoiceConnectionAtom : voiceConnectionAtom)(
-    grant.destination.environmentId,
-  );
+  const connectionAtom = (
+    cloud?.provider === "codex"
+      ? codexVoiceConnectionAtom
+      : cloud
+        ? cloudVoiceConnectionAtom
+        : voiceConnectionAtom
+  )(grant.destination.environmentId);
   const connection = get(connectionAtom);
-  const registry = get.registry;
+  const mac = macVoiceEnabledAtom(grant.destination.environmentId);
+  const useMac = cloud?.provider === "codex" && get(mac);
+  if (!connection && cloud?.provider === "codex" && hasEnvironmentVoiceCapture && directSignedIn) {
+    return {
+      transcriber: directCodexTranscriber(
+        () =>
+          registry.get(voiceGrantAtom) === grant &&
+          registry.get(connectionAtom) === null &&
+          registry.get(directCodexSignedInAtom),
+      ),
+    };
+  }
   return {
     transcriber:
       connection &&
       environmentTranscriber(
         connection,
-        () => registry.get(voiceGrantAtom) === grant && registry.get(connectionAtom) === connection,
+        () =>
+          registry.get(voiceGrantAtom) === grant &&
+          registry.get(connectionAtom) === connection &&
+          (cloud?.provider !== "codex" || registry.get(mac) === useMac),
         cloud,
+        useMac,
       ),
   };
 });

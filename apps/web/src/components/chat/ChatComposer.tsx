@@ -131,6 +131,7 @@ import {
   composerFileNeedsReattach,
   composerDraftHasUserContent,
   composerTargetKey,
+  finalizePromotedDraftThreadByRef,
   readComposerDraftPrompt,
   resolveLiveComposerDraftTarget,
   useComposerDraftStore,
@@ -189,7 +190,25 @@ import {
   ComposerSpeechNotice,
 } from "./ComposerSpeechButton";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
-import { shortcutLabelForCommand, type ShortcutMatchContext } from "../../keybindings";
+import {
+  resolveShortcutCommand,
+  shortcutLabelForCommand,
+  type ShortcutMatchContext,
+} from "../../keybindings";
+import { isCommandPaletteOpen } from "../../commandPaletteBus";
+import { draftSendGroup } from "../../lib/draftThreadGroup";
+import { resolveVoiceAvailability } from "../../voice/voiceAvailability";
+import { desktopAudioHost, useDesktopVoiceAccess } from "../../voice/macVoice";
+import {
+  launchEmptyVoiceThread,
+  toggleThreadVoice,
+  useVoicePhaseFor,
+  useVoiceMicrophoneReserved,
+  voiceMode,
+} from "../../voice/voiceMode";
+import { hasPresentedActiveVoiceInput } from "../../speech/voiceInputSession";
+import { finishDictationNotice } from "../../voice/voiceMedia";
+import { ComposerVoiceButton, VoiceModeStrip } from "./VoiceModeStrip";
 import {
   type TerminalContextDraft,
   type TerminalContextSelection,
@@ -301,7 +320,7 @@ import { useManagedPolicy } from "../../state/managedPolicy";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
-import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
+import { isVideoAttachment, type SessionPhase, type Thread, type ThreadShell } from "../../types";
 import {
   type ComposerPromptHistory,
   type ComposerPromptHistoryPosition,
@@ -372,6 +391,8 @@ function consumePasteAsTextShortcut(deadline: { current: number }): boolean {
 }
 
 export interface ChatComposerHandle {
+  /** False when the provider handles /voice itself. */
+  tryToggleVoice?: () => boolean;
   focusAtEnd: () => void;
   focusAt: (cursor: number) => void;
   addDroppedFiles: (files: File[]) => void;
@@ -477,6 +498,7 @@ export interface ChatComposerProps {
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
   readPromptHistory: () => ComposerPromptHistory;
+  activeThreadShell: ThreadShell | null;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
 
@@ -1245,6 +1267,101 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (multipleModelSelections === null ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
+  // Empty drafts follow the current picker, even before a thread shell exists.
+  const voiceThread = activeThread ?? props.activeThreadShell ?? null;
+  const voiceProviderInstanceId =
+    routeKind === "draft"
+      ? selectedInstanceId
+      : (voiceThread?.providerInstanceId ?? selectedInstanceId);
+  const macVoiceAccess = useDesktopVoiceAccess(environmentId);
+  const voiceProvider = providerStatuses.find(
+    (provider) => provider.instanceId === voiceProviderInstanceId,
+  );
+  const voiceViaMac =
+    macVoiceAccess &&
+    desktopAudioHost(environmentId) !== environmentId &&
+    (voiceProvider?.driver !== "codex" || voiceProvider?.supportsVoice !== true);
+  const voiceBlockedReason =
+    environmentUnavailable !== null
+      ? gt`Environment disconnected`
+      : routeKind === "draft" && (projectSelectionRequired || activeProjectId === null)
+        ? gt`Choose a project before starting voice`
+        : routeKind === "draft" && multipleModelSelections !== null
+          ? gt`Select a single model to use voice`
+          : null;
+  const voiceAvailability = resolveVoiceAvailability({
+    macVoiceAccess,
+    provider: voiceProvider,
+    canOperateThread,
+    blockedReason: voiceBlockedReason,
+  });
+  const voicePhase = useVoicePhaseFor(routeThreadRef);
+  const voiceEngaged = voicePhase !== "idle";
+  // A conversation stays stoppable here even if its provider stopped offering voice.
+  const voiceSupported = voiceAvailability.kind !== "unsupported" || voiceEngaged;
+  const voiceDraftLaunchingRef = useRef(false);
+  const toggleVoice = useStableCallback(() => {
+    if (voiceMode.isActiveFor(routeThreadRef)) {
+      voiceMode.stop();
+      return;
+    }
+    if (voiceAvailability.kind !== "ready" || routeKind !== "draft") {
+      toggleThreadVoice(routeThreadRef, voiceAvailability);
+      return;
+    }
+    if (hasPresentedActiveVoiceInput()) {
+      toastManager.add({ type: "info", title: finishDictationNotice() });
+      return;
+    }
+    if (voiceDraftLaunchingRef.current || activeProjectId === null) return;
+    const draftSession =
+      draftId !== null ? useComposerDraftStore.getState().getDraftSession(draftId) : null;
+    const targetProjectId = draftSession?.projectId ?? activeProjectId;
+    const targetThreadRef = routeThreadRef;
+    const stillHere = () =>
+      composerMountedRef.current && composerDraftTargetKeyRef.current === composerDraftTargetKey;
+    voiceDraftLaunchingRef.current = true;
+    void launchEmptyVoiceThread({
+      environmentId,
+      threadId: targetThreadRef.threadId,
+      projectId: targetProjectId,
+      title: gt`New thread`,
+      modelSelection: selectedModelSelection,
+      runtimeMode: compatibleRuntimeMode,
+      envMode: draftSession?.envMode,
+      branch: draftSession?.branch,
+      worktreePath: draftSession?.worktreePath,
+      startFromOrigin: draftSession?.startFromOrigin,
+      worktreeRepositories: draftSession?.worktreeRepositories,
+      group: draftSendGroup(draftSession?.group, environmentId),
+    })
+      .then(() => {
+        const startHere = stillHere();
+        finalizePromotedDraftThreadByRef(targetThreadRef);
+        if (!startHere) return;
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(targetThreadRef),
+          replace: true,
+        });
+        toggleThreadVoice(targetThreadRef, voiceAvailability);
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: m(msg("Couldn't start voice")),
+          description: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        voiceDraftLaunchingRef.current = false;
+      });
+  });
+  const tryToggleVoice = useStableCallback(() => {
+    if (!voiceSupported) return false;
+    toggleVoice();
+    return true;
+  });
   const selectedProviderSkills = selectedProviderStatus
     ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
     : NO_PROVIDER_SKILLS;
@@ -1411,6 +1528,41 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     };
   }, [backgroundThread, view]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- binds voice shortcuts to window keyboard events for the mounted composer
+  useEffect(() => {
+    if (backgroundThread) return;
+    const handler = (event: globalThis.KeyboardEvent) => {
+      if (isCommandPaletteOpen() || event.isComposing || event.keyCode === 229) return;
+      const command = resolveShortcutCommand(event, keybindings, {
+        context: {
+          ...getShortcutContext(event.target),
+          modelPickerOpen: isComposerModelPickerOpen,
+        },
+      });
+      if (command === "voice.toggleMute") {
+        // Muting is global: the microphone belongs to the one conversation.
+        if (voiceMode.getState().phase === "idle") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) voiceMode.toggleMuted();
+        return;
+      }
+      if (command !== "voice.toggle" || !voiceSupported) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) toggleVoice();
+    };
+    window.addEventListener("keydown", handler, true);
+    return () => window.removeEventListener("keydown", handler, true);
+  }, [
+    backgroundThread,
+    getShortcutContext,
+    isComposerModelPickerOpen,
+    keybindings,
+    toggleVoice,
+    voiceSupported,
+  ]);
+
   const composerSendState = deriveComposerSendState({
     prompt,
     imageCount: composerImages.length + composerFiles.length,
@@ -1456,6 +1608,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sideChatDisabledReason: props.sideChatDisabledReason ?? null,
     freshSessionAvailable: props.onFreshSession !== undefined,
     compactSlashCommandAvailable,
+    voiceSlashCommand: voiceSupported ? (voiceEngaged ? "stop" : "start") : null,
     slashCommandAtPromptStart,
     selectedProvider,
     selectedProviderSkills,
@@ -2215,7 +2368,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const readComposerSnapshotStable = useStableCallback(readComposerSnapshot);
 
+  const voiceMicrophoneReserved = useVoiceMicrophoneReserved();
   const dictationDisabled =
+    voiceMicrophoneReserved ||
     !canOperateThread ||
     environmentUnavailable !== null ||
     projectSelectionRequired ||
@@ -2261,7 +2416,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     label: activeThread?.title ?? null,
     presented: !hiddenThread,
     readsActivity: false,
-    offerSetup: false,
     inlineSetup: true,
     persistentDraft: questionAttachmentTarget
       ? questionVoicePersistentDraft
@@ -2416,9 +2570,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     </div>
   ) : null;
   const speechDownload = speechInput.state.phase === "idle" ? (speechInput.download ?? null) : null;
+  const needsDictationSetup =
+    !speechInput.available && !speechDownload && !speechInput.busyElsewhere;
   const speechControls =
     // Another draft's recording dims this mic in place, so the footer keeps its width.
-    speechInput.available || speechDownload || speechInput.busyElsewhere ? (
+    voiceSupported || !needsDictationSetup ? (
       <>
         <ComposerSpeechNotice
           state={speechInput.state}
@@ -2433,10 +2589,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           floatingStatus
           download={speechDownload}
           state={speechInput.state}
-          shortcutLabel={dictationShortcutLabel}
+          setupRequired={needsDictationSetup}
+          shortcutLabel={needsDictationSetup ? null : dictationShortcutLabel}
           disabled={dictationDisabled || speechInput.busyElsewhere}
-          onStart={() => void speechInput.start()}
-          onPrewarm={speechInput.prewarm}
+          onStart={() =>
+            needsDictationSetup
+              ? void navigate({ to: "/settings/voice" })
+              : void speechInput.start()
+          }
+          onPrewarm={needsDictationSetup ? undefined : speechInput.prewarm}
           onStop={() => void speechInput.stop()}
           onCancel={() => speechInput.cancel()}
           onSkipPostProcessing={() => speechInput.skipPostProcessing()}
@@ -2514,6 +2675,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         );
         if (applied) setComposerHighlightedItemId(null);
         return;
+      }
+      if (item.command === "voice") {
+        const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+        });
+        if (applied) {
+          setComposerHighlightedItemId(null);
+          toggleVoice();
+        }
       }
       return;
     }
@@ -4049,6 +4219,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useImperativeHandle(
     composerRef,
     () => ({
+      tryToggleVoice,
       focusAtEnd: () => {
         composerEditorRef.current?.focusAtEnd();
       },
@@ -4323,6 +4494,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
     }),
     [
+      tryToggleVoice,
       activeThread,
       activeThreadId,
       addComposerAttachments,
@@ -4526,6 +4698,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         <ComposerBanner.Column>
           <ComposerBannerStack items={shelfItems} />
           <ReadAloudBar />
+          {voiceEngaged ? (
+            <ComposerBanner.Attachment>
+              <VoiceModeStrip
+                target={routeThreadRef}
+                pi={voiceProvider?.driver === "pi"}
+                viaMac={voiceViaMac}
+              />
+            </ComposerBanner.Attachment>
+          ) : null}
           {showComposerTopDrawer ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-top-drawer="true" variant="info">
@@ -4933,6 +5114,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
+                  {voiceSupported ? (
+                    <ComposerVoiceButton
+                      pi={voiceProvider?.driver === "pi"}
+                      viaMac={voiceViaMac}
+                      engaged={voiceEngaged}
+                      disabledReason={
+                        voiceAvailability.kind === "unavailable" && !voiceEngaged
+                          ? voiceAvailability.reason
+                          : null
+                      }
+                      onToggle={toggleVoice}
+                    />
+                  ) : null}
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}

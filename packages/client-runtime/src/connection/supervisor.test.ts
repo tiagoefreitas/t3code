@@ -114,6 +114,26 @@ const LAN_THEN_RELAY_ENTRY: ConnectionCatalogEntry = {
   alternateRoutes: [{ target: RELAY_TARGET, profile: Option.none() }],
   enabled: true,
 };
+function localEntry(httpHost = "127.0.0.1", wsHost = httpHost): ConnectionCatalogEntry {
+  const target = new BearerConnectionTarget({
+    environmentId: TARGET.environmentId,
+    label: TARGET.label,
+    connectionId: "bearer:local",
+  });
+  return {
+    target,
+    profile: Option.some(
+      new BearerConnectionProfile({
+        connectionId: target.connectionId,
+        environmentId: target.environmentId,
+        label: target.label,
+        httpBaseUrl: `http://${httpHost}:18979/`,
+        wsBaseUrl: `ws://${wsHost}:18979/`,
+      }),
+    ),
+    enabled: true,
+  };
+}
 
 const SSH_ENTRY: ConnectionCatalogEntry = {
   target: new SshConnectionTarget({
@@ -465,6 +485,84 @@ describe("EnvironmentSupervisor", () => {
 
       expect(settled.phase).toBe(phase);
       expect(yield* Ref.get(harness.sessionCount)).toBe(sessions);
+    }),
+  );
+
+  it.effect.each(["127.0.0.1", "[::1]", "localhost"])(
+    "connects to a paired loopback proxy on %s while the device reports offline",
+    (host) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          networkStatus: "offline",
+          prepare: (_attempt, target) => Effect.succeed(preparedFor(target)),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(localEntry(host), {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        const settled = yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" || state.phase === "offline",
+        );
+        expect(settled).toMatchObject({ phase: "connected", network: "unknown" });
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      }),
+  );
+
+  it.effect.each([
+    { label: "LAN", entry: { ...LAN_ROUTE, enabled: true } },
+    { label: "remote socket", entry: localEntry("127.0.0.1", "example.test") },
+    { label: "remote HTTP", entry: localEntry("example.test", "localhost") },
+    { label: "malformed socket", entry: localEntry("localhost", "[invalid") },
+    { label: "relay fallback", entry: { ...localEntry(), alternateRoutes: [RELAY_ENTRY] } },
+  ])("parks a $label route while offline", ({ entry }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ networkStatus: "offline" });
+      const supervisor = yield* EnvironmentSupervisor.make(entry, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      yield* TestClock.adjust("1 second");
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("offline");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(0);
+    }),
+  );
+
+  it.effect("keeps loopback setup running when the network drops", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        prepare: (_attempt, target) =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.sleep("1 second")),
+            Effect.as(preparedFor(target)),
+          ),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(localEntry(), {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      yield* Deferred.await(started);
+      yield* harness.setNetworkStatus("offline");
+      yield* TestClock.adjust("1 second");
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
+    }),
+  );
+
+  it.effect("resumes a loopback connection when its remote fallback is removed offline", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        networkStatus: "offline",
+        prepare: (_attempt, target) => Effect.succeed(preparedFor(target)),
+      });
+      const local = localEntry();
+      const supervisor = yield* EnvironmentSupervisor.make(
+        { ...local, alternateRoutes: [LAN_ROUTE] },
+        { initiallyDesired: true },
+      ).pipe(Effect.provide(harness.dependencies));
+      yield* awaitState(supervisor.state, (state) => state.phase === "offline");
+      yield* supervisor.updateEntry!(local);
+      yield* TestClock.adjust("1 second");
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
     }),
   );
 

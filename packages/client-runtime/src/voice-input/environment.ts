@@ -16,8 +16,11 @@ import {
 } from "@t3tools/contracts";
 import type {
   CloudSpeechModelId,
+  CloudDictationProvider,
+  CloudSpeechKeys,
   CloudSpeechProvider,
   EnvironmentSpeechModelDownload,
+  ServerProvider,
   SettingsSecretValue,
   SpeechAcceleration,
   SpeechModelUnloadTimeout,
@@ -85,6 +88,23 @@ export const getEnvironmentSpeechStatus = (prepared: PreparedConnection) =>
     run: ({ client, headers }) => client.status({ headers }),
   });
 
+/** Never pick a different signed-in instance when the default Codex account is absent. */
+export function codexDictationReady(
+  providers:
+    | ReadonlyArray<Pick<ServerProvider, "driver" | "instanceId" | "enabled" | "supportsVoice">>
+    | undefined,
+) {
+  return (
+    providers?.some(
+      (provider) =>
+        provider.instanceId === "codex" &&
+        provider.driver === "codex" &&
+        provider.enabled &&
+        provider.supportsVoice === true,
+    ) === true
+  );
+}
+
 export const getCloudSpeechKeys = (prepared: PreparedConnection) =>
   request({
     group: "voice",
@@ -103,18 +123,29 @@ export const getCloudSpeechModels = (prepared: PreparedConnection) =>
     run: ({ client, headers }) => client.cloudModels({ headers }),
   });
 
-export const requireCloudSpeechKey = (
+/** Keep the microphone and the upload preflight on the same readiness check. */
+export function cloudDictationReady(
+  keys: CloudSpeechKeys | null | undefined,
+  provider: CloudDictationProvider,
+): boolean {
+  return provider === "codex" ? keys?.codexSubscription === true : keys?.[provider] === true;
+}
+
+export const requireCloudDictation = (
   prepared: PreparedConnection,
-  provider: CloudSpeechProvider,
+  provider: CloudDictationProvider,
 ) =>
   getCloudSpeechKeys(prepared).pipe(
     Effect.flatMap((keys) =>
-      keys[provider]
+      cloudDictationReady(keys, provider)
         ? Effect.void
         : Effect.fail(
             new VoiceTranscriptionError({
               code: "unavailable",
-              message: new CloudSpeechError({ provider, reason: "missing-key" }).message,
+              message: new CloudSpeechError({
+                provider,
+                reason: provider === "codex" ? "subscription-unavailable" : "missing-key",
+              }).message,
             }),
           ),
     ),
@@ -197,13 +228,19 @@ const uploadablePcm = (prepared: PreparedConnection, pcm: SpeechPcm) =>
 
 export const transcribeCloudPcm = (
   prepared: PreparedConnection,
-  provider: CloudSpeechProvider,
+  provider: CloudDictationProvider,
   pcm: SpeechPcm,
   options: SpeechTranscriptionOptions,
   canSend: () => boolean,
   model?: CloudSpeechModelId,
 ) => {
-  const query = model === undefined ? {} : { model };
+  // Codex auto-detects the language. A previous model, language, translation preference or
+  // recognition hint must not affect this grant. Aliases still apply on the environment.
+  const query = provider === "openrouter" && model !== undefined ? { model } : {};
+  const transcriptionOptions: SpeechTranscriptionOptions =
+    provider === "codex"
+      ? { ...options, speechLanguage: "auto", speechTranslateToEnglish: false, speechHints: [] }
+      : options;
   return request({
     group: "voice",
     prepared,
@@ -216,7 +253,7 @@ export const transcribeCloudPcm = (
         headers,
         params: { provider },
         query,
-        payload: encodeSpeechPcmRequest(uploadablePcm(prepared, pcm), options),
+        payload: encodeSpeechPcmRequest(uploadablePcm(prepared, pcm), transcriptionOptions),
       }),
   }).pipe(
     Effect.mapError((error) =>

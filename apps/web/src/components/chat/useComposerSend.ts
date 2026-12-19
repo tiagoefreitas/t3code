@@ -51,7 +51,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { createModelSelection } from "@t3tools/shared/model";
+import { createModelSelection, modelSelectionsEqual } from "@t3tools/shared/model";
 import { type SetStateAction, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -63,6 +63,7 @@ import {
 import {
   type ComposerSubmissionIntent,
   collapseExpandedComposerCursor,
+  parseStandaloneComposerSlashCommand,
 } from "../../composer-logic";
 import { type ChatMessage, DEFAULT_INTERACTION_MODE } from "../../types";
 import { recordPromptSent } from "../GitHubStarPrompt";
@@ -984,6 +985,22 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       return;
     }
+    const parsedSlashCommand =
+      composerHoldsOnlyText && multipleModelSelections === null
+        ? parseStandaloneComposerSlashCommand(trimmed)
+        : null;
+    // The waveform, shortcut and typed command share draft promotion and
+    // microphone ownership. Other providers still receive "/voice" as text.
+    if (
+      parsedSlashCommand === "voice" &&
+      isCurrentRouteThread() &&
+      composerRef.current?.tryToggleVoice?.()
+    ) {
+      promptRef.current = "";
+      clearComposerDraftContent(composerDraftTarget);
+      composerRef.current?.resetCursorState();
+      return;
+    }
     // Read once: an arm made while this send is in flight belongs to the next message.
     const freshArm = freshSessionAvailable ? readFreshSessionArm(routeThreadKey) : undefined;
     if (!hasSendableContent) {
@@ -1537,6 +1554,9 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
+    const draftModelSelectionExplicit =
+      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
+        ?.modelSelectionExplicit === true;
     clearComposerDraftContent(composerDraftTarget);
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
     if (currentRouteThreadKeyRef.current === routeThreadKey) {
@@ -1681,7 +1701,12 @@ export function useComposerSend(input: ComposerSendInput) {
               ),
             }),
           },
-          modelSelection: ctxSelectedModelSelection,
+          ...(isLocalDraftThread ||
+          bootstrap !== undefined ||
+          draftModelSelectionExplicit ||
+          !modelSelectionsEqual(ctxSelectedModelSelection, activeThread.modelSelection)
+            ? { modelSelection: ctxSelectedModelSelection }
+            : {}),
           titleSeed: title,
           runtimeMode,
           interactionMode: DEFAULT_INTERACTION_MODE,

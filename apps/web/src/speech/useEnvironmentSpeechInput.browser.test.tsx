@@ -78,6 +78,10 @@ vi.mock("../state/session", () => ({
   },
 }));
 vi.mock("../state/clientHostEnvironment", () => ({ useIsClientHostEnvironment: () => false }));
+vi.mock("../voice/macVoice", () => ({
+  useDesktopDictationHost: () => null,
+  desktopDictationFor: () => undefined,
+}));
 vi.mock("../state/environments", () => ({
   usePrimaryEnvironmentId: () => mocks.primaryEnvironmentId,
   useEnvironment: (environmentId: string | null) =>

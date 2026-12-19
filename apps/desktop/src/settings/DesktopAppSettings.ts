@@ -495,6 +495,29 @@ const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (inp
   }).pipe(Effect.ensuring(input.fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)));
 });
 
+// Seed ordinary preferences once. Never import another Electron identity's
+// encrypted catalog, device proofs, cookies, or local storage.
+export const seedVoicePreferences = Effect.fn("desktop.settings.seedVoicePreferences")(
+  function* () {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    if (!environment.isVoiceDesktop) return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    for (const target of [environment.desktopSettingsPath, environment.clientSettingsPath]) {
+      const source = path.join(environment.stateDir, path.basename(target));
+      if (source === target || (yield* fs.exists(target)) || !(yield* fs.exists(source))) continue;
+      const contents = yield* fs.readFile(source);
+      yield* fs.makeDirectory(path.dirname(target), { recursive: true, mode: 0o700 });
+      yield* fs.writeFile(target, contents, { flag: "wx", mode: 0o600 }).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "AlreadyExists",
+          () => Effect.void,
+        ),
+      );
+    }
+  },
+);
+
 /** @public */
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -545,6 +568,12 @@ export const make = Effect.gen(function* () {
   return DesktopAppSettings.of({
     get: SynchronizedRef.get(settingsRef),
     load: Effect.gen(function* () {
+      yield* seedVoicePreferences().pipe(
+        Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.catch(() => Effect.logWarning("Could not copy one or more Voice preferences.")),
+      );
       const settings = yield* readSettings(
         fileSystem,
         environment.desktopSettingsPath,

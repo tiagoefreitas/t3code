@@ -16,19 +16,33 @@ import {
   type ThreadSearchShell,
 } from "./threadSearch.ts";
 import { adjacentGroupMembers, placePinnedGroups } from "./threadGroups.ts";
-import { effectiveSnoozed } from "./threadSettled.ts";
+import { effectiveSnoozed, threadWokeAt } from "./threadSettled.ts";
 import { isShownUnderParent, movedThreadCopyKeys } from "./threadShell.ts";
 import {
+  THREAD_ATTENTION_ORDER,
+  resolveThreadListRowStatus,
+  threadAttentionKind,
+  type ThreadAttentionKind,
+} from "./threadStatus.ts";
+import {
+  resolveThreadActivityTimestamp,
   sortActiveThreadsByOrderKey,
   sortPinnedThreadsByOrderKey,
   sortSettledThreads,
+  toSortableTimestamp,
   type SettledThreadTimestampInput,
 } from "./threadSort.ts";
 
 export const THREAD_LIST_SETTLED_INITIAL_COUNT = 10;
 export const THREAD_LIST_SETTLED_PAGE_COUNT = 25;
 
-export type ThreadListSection = "pinned" | "active" | "working" | "snoozed" | "settled";
+export type ThreadListSection =
+  | "pinned"
+  | "active"
+  | "working"
+  | "attention"
+  | "snoozed"
+  | "settled";
 
 export interface EnvironmentLookup {
   readonly has: (environmentId: EnvironmentId) => boolean;
@@ -176,6 +190,9 @@ export type PartitionableThread = Pick<
   | "activeOrderKey"
 > & {
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest">;
+  readonly lastVisitedAt?: string | null | undefined;
+  readonly blockedOnThreadWait?: boolean | undefined;
+  readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"] | undefined;
 };
 
 export interface PartitionThreadListInput<T extends PartitionableThread> {
@@ -204,6 +221,7 @@ export interface PartitionThreadListInput<T extends PartitionableThread> {
 
 export interface ThreadListPartition<T> {
   readonly visibleThreads: readonly T[];
+  readonly attentionThreads: readonly T[];
   readonly pinnedThreads: readonly T[];
   readonly activeThreads: readonly T[];
   readonly workingThreads: readonly T[];
@@ -270,8 +288,8 @@ export function partitionThreadList<T extends PartitionableThread>(
   }
 
   placePinnedGroups(pinned, active);
-  const pinnedThreads = adjacentGroupMembers(sortPinnedThreadsByOrderKey(pinned));
-  const activeThreads = adjacentGroupMembers(
+  const pinnedThreads = orderPinnedThreadRows(sortPinnedThreadsByOrderKey(pinned), input.now);
+  const sortedActive = adjacentGroupMembers(
     input.sortActiveBySend
       ? sortWorkingThreadsBySend(active)
       : workingShelfEnabled
@@ -279,6 +297,7 @@ export function partitionThreadList<T extends PartitionableThread>(
         : sortActiveThreadsByOrderKey(active, undefined, visibleThreads),
     true,
   );
+  const { attentionThreads, activeThreads } = extractAttentionThreads(sortedActive);
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);
   const snoozedByWake = sortSnoozedThreads(snoozed);
   const snoozedThreads = adjacentGroupMembers(snoozedByWake, true);
@@ -290,19 +309,133 @@ export function partitionThreadList<T extends PartitionableThread>(
 
   return {
     visibleThreads,
+    attentionThreads,
     pinnedThreads,
     activeThreads,
     workingThreads,
     snoozedThreads,
     settledThreads,
     searchableThreads: [
+      ...workingThreads,
+      ...attentionThreads,
       ...pinnedThreads,
       ...activeThreads,
-      ...workingThreads,
       ...snoozedThreads,
       ...settledThreads,
     ],
     nextSnoozeWakeAt,
+  };
+}
+
+function rowStatusInput(thread: PartitionableThread) {
+  return {
+    ...thread,
+    blockedOnThreadWait: thread.blockedOnThreadWait ?? false,
+    connectionPhase: thread.connectionPhase ?? "connected",
+  };
+}
+
+function hasUnseenWake(thread: PartitionableThread, now: string) {
+  if (thread.lastVisitedAt === undefined || thread.snoozedUntil == null) return false;
+  const wake = threadWokeAt(thread, { now });
+  const visited = Date.parse(thread.lastVisitedAt ?? "");
+  return wake !== null && (Number.isNaN(visited) || visited < Date.parse(wake));
+}
+
+type PinPriority = "working" | "attention" | "quiet";
+
+function pinPriority(thread: PartitionableThread, now: string): PinPriority {
+  const row = rowStatusInput(thread);
+  const status = resolveThreadListRowStatus(row);
+  if (status === "working") return "working";
+  if (threadAttentionKind(row, status) !== null || hasUnseenWake(thread, now)) return "attention";
+  return "quiet";
+}
+
+function pinnedActivityTimestampMs(thread: PartitionableThread): number {
+  const activity = resolveThreadActivityTimestamp(thread);
+  return Math.max(
+    toSortableTimestamp(activity ?? undefined) ?? 0,
+    toSortableTimestamp(thread.latestUserAuthoredMessageAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.createdAt) ?? 0,
+  );
+}
+
+function sortPinnedBucketByRecentActivity<T extends PartitionableThread>(
+  threads: readonly T[],
+): readonly T[] {
+  if (threads.length < 2) return [...threads];
+  const timestamps = new Map(threads.map((thread) => [thread, pinnedActivityTimestampMs(thread)]));
+  const incomingIndex = new Map(threads.map((thread, index) => [thread, index]));
+  const groupLatest = new Map<string, number>();
+  for (const thread of threads) {
+    if (!thread.group) continue;
+    const ts = timestamps.get(thread)!;
+    const prev = groupLatest.get(thread.group.id);
+    if (prev === undefined || ts > prev) groupLatest.set(thread.group.id, ts);
+  }
+  const placeOf = (thread: T) =>
+    thread.group ? groupLatest.get(thread.group.id)! : timestamps.get(thread)!;
+  return adjacentGroupMembers(
+    [...threads].sort(
+      (left, right) =>
+        placeOf(right) - placeOf(left) || incomingIndex.get(left)! - incomingIndex.get(right)!,
+    ),
+  );
+}
+
+/** Keep groups together, prioritize Working and unread/actionable pins, and sort quiet pins by most recent activity. */
+export function orderPinnedThreadRows<T extends PartitionableThread>(
+  threads: readonly T[],
+  now: string,
+): T[] {
+  const groups = new Map<string, PinPriority>();
+  for (const thread of threads) {
+    if (!thread.group || groups.get(thread.group.id) === "working") continue;
+    const priority = pinPriority(thread, now);
+    if (priority !== "quiet") groups.set(thread.group.id, priority);
+  }
+  const buckets: Record<PinPriority, T[]> = { working: [], attention: [], quiet: [] };
+  for (const thread of adjacentGroupMembers(threads)) {
+    const priority = thread.group
+      ? (groups.get(thread.group.id) ?? "quiet")
+      : pinPriority(thread, now);
+    buckets[priority].push(thread);
+  }
+  return buckets.working.concat(buckets.attention, sortPinnedBucketByRecentActivity(buckets.quiet));
+}
+
+function extractAttentionThreads<T extends PartitionableThread>(threads: readonly T[]) {
+  // The input is already grouped. Keep each block at its most urgent member's priority.
+  const groupKinds = new Map<string, ThreadAttentionKind>();
+  for (const thread of threads) {
+    if (!thread.group) continue;
+    const kind = threadAttentionKind(rowStatusInput(thread));
+    if (!kind) continue;
+    const previous = groupKinds.get(thread.group.id);
+    if (
+      !previous ||
+      THREAD_ATTENTION_ORDER.indexOf(kind) < THREAD_ATTENTION_ORDER.indexOf(previous)
+    ) {
+      groupKinds.set(thread.group.id, kind);
+    }
+  }
+  const buckets: Record<ThreadAttentionKind, T[]> = {
+    input: [],
+    failed: [],
+    limited: [],
+    done: [],
+  };
+  const activeThreads: T[] = [];
+  for (const thread of threads) {
+    const kind = thread.group
+      ? groupKinds.get(thread.group.id)
+      : threadAttentionKind(rowStatusInput(thread));
+    (kind ? buckets[kind] : activeThreads).push(thread);
+  }
+  return {
+    attentionThreads: THREAD_ATTENTION_ORDER.flatMap((kind) => buckets[kind]),
+    activeThreads,
   };
 }
 
@@ -319,6 +452,7 @@ function pushToSection<T>(
     case "pinned":
       pinned.push(thread);
       break;
+    case "attention":
     case "active":
       active.push(thread);
       break;

@@ -11,13 +11,18 @@ export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
 
 export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter", "elevenlabs"]);
 export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
+/** Subscription dictation never participates in API key storage or synthesis. */
+export const CloudDictationProvider = Schema.Literals(["codex", ...CloudSpeechProvider.literals]);
+export type CloudDictationProvider = typeof CloudDictationProvider.Type;
 export const CLOUD_SPEECH_LABELS = {
+  codex: "Codex subscription",
   openai: "OpenAI",
   xai: "Grok Voice Transcribe",
   openrouter: "OpenRouter",
   elevenlabs: "ElevenLabs",
 } as const;
 export const CLOUD_SPEECH_PROVIDER_NAMES = {
+  codex: "Codex",
   openai: "OpenAI",
   xai: "xAI",
   openrouter: "OpenRouter",
@@ -25,6 +30,8 @@ export const CLOUD_SPEECH_PROVIDER_NAMES = {
 } as const;
 /** Servers that predate OpenRouter report only the first two providers. */
 export const CloudSpeechKeys = Schema.Struct({
+  /** True when the default Codex provider can use its ChatGPT subscription. No key is stored. */
+  codexSubscription: Schema.optionalKey(Schema.Boolean),
   openai: Schema.Boolean,
   xai: Schema.Boolean,
   openrouter: Schema.optionalKey(Schema.Boolean),
@@ -102,9 +109,11 @@ export type CloudSpeechModels = typeof CloudSpeechModels.Type;
 export class CloudSpeechError extends Schema.TaggedError<CloudSpeechError>()(
   "CloudSpeechError",
   {
-    provider: CloudSpeechProvider,
+    provider: CloudDictationProvider,
     cause: SpeechErrorCause,
     reason: Schema.Literals([
+      "subscription-unavailable",
+      "subscription-rejected",
       "missing-key",
       "key-changed",
       "unreadable-key",
@@ -119,6 +128,10 @@ export class CloudSpeechError extends Schema.TaggedError<CloudSpeechError>()(
   override get message() {
     const name = CLOUD_SPEECH_PROVIDER_NAMES[this.provider];
     switch (this.reason) {
+      case "subscription-unavailable":
+        return "Sign in with ChatGPT on the selected environment’s default Codex provider to use subscription dictation.";
+      case "subscription-rejected":
+        return "Codex declined this recording. Check your ChatGPT sign-in and subscription access on the selected environment.";
       case "missing-key":
         return `Add your ${name} API key in Settings → Voice.`;
       case "key-changed":

@@ -16,6 +16,8 @@ import {
   type OrchestrationV2Subagent,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderVoiceSessionError,
+  type ProviderVoiceSessionEvent,
   ProviderSessionId,
   type RunId,
   type ServerSettings as ServerSettingsValue,
@@ -95,6 +97,7 @@ import {
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { RuntimePolicyV2 } from "./RuntimePolicy.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
@@ -261,6 +264,10 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
 export interface ProviderSessionManagerV2Shape {
+  readonly startVoiceSession: (input: {
+    readonly threadId: ThreadId;
+    readonly offerSdp: string;
+  }) => Stream.Stream<ProviderVoiceSessionEvent, ProviderVoiceSessionError>;
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
     readonly threadId: ThreadId;
@@ -505,6 +512,7 @@ export const layerWithOptions = (
   | ProviderEventIngestor.ProviderEventIngestorV2
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ProviderInstallationGate.ProviderInstallationGate
+  | RuntimePolicyV2
   | ThreadCommandExecutor.ThreadCommandExecutor
 > =>
   Layer.effect(
@@ -553,6 +561,7 @@ export const layerWithOptions = (
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const voicePolicy = yield* RuntimePolicyV2;
       const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const agentScope = yield* AgentScope;
       const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
@@ -701,6 +710,7 @@ export const layerWithOptions = (
       const releaseCleanups = yield* FiberSet.make();
       const nextSubscriberId = yield* Ref.make(0);
       const sessionOpen = yield* KeyedLock.make<ProviderSessionId>();
+      const voiceStart = yield* KeyedLock.make<ThreadId>();
       const openGenerations = yield* Ref.make(0);
       /** Kept until the latest open records its release, so an older release still sees it was replaced. */
       const latestOpenGeneration = new Map<string, number>();
@@ -3509,6 +3519,7 @@ export const layerWithOptions = (
         ),
       );
 
+      let nextVoiceOrdinal = -1;
       const checkDriver = (
         input: {
           readonly providerSessionId: ProviderSessionId;
@@ -3540,7 +3551,229 @@ export const layerWithOptions = (
           ),
         );
 
-      return ProviderSessionManagerV2.of({
+      const manager: ProviderSessionManagerV2Shape = ProviderSessionManagerV2.of({
+        startVoiceSession: (input) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const prepared = yield* voiceStart.withLock(
+                input.threadId,
+                Effect.gen(function* () {
+                  const projection = yield* projectionStore.getThreadRecords(input.threadId, [
+                    "providerThreads",
+                    "providerSessions",
+                  ]);
+                  const thread = projection.thread;
+                  if (thread.deletedAt !== null || thread.archivedAt !== null) {
+                    return yield* new ProviderVoiceSessionError({
+                      threadId: input.threadId,
+                      detail: "Voice conversations are unavailable on archived or deleted threads.",
+                    });
+                  }
+                  const runtimePolicy = yield* voicePolicy.resolve({
+                    thread,
+                    modelSelection: thread.modelSelection,
+                  });
+                  if (thread.activeProviderThreadId === null) {
+                    const adapter = yield* registry.get(thread.modelSelection.instanceId).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderVoiceSessionError({
+                            threadId: input.threadId,
+                            detail: "The selected provider is not available for voice.",
+                            cause,
+                          }),
+                      ),
+                    );
+                    if (adapter.driver !== "codex") {
+                      return yield* new ProviderVoiceSessionError({
+                        threadId: input.threadId,
+                        detail: `Provider '${adapter.driver}' does not support voice conversations.`,
+                      });
+                    }
+                    const providerSessionId = yield* idAllocator.allocate.providerSession({
+                      providerInstanceId: thread.modelSelection.instanceId,
+                      threadId: input.threadId,
+                    });
+                    const runtime = yield* manager.open({
+                      threadId: input.threadId,
+                      providerSessionId,
+                      modelSelection: thread.modelSelection,
+                      runtimePolicy,
+                      expectedDriver: adapter.driver,
+                    });
+                    const entry = (yield* Ref.get(sessions)).get(
+                      sessionKey(runtime.providerSessionId),
+                    );
+                    if (!entry || entry.exposedRuntime !== runtime) {
+                      return yield* new ProviderVoiceSessionError({
+                        threadId: input.threadId,
+                        detail: "The Codex session changed. Try starting voice again.",
+                      });
+                    }
+                    if (!runtime.startVoiceSession) {
+                      return yield* new ProviderVoiceSessionError({
+                        threadId: input.threadId,
+                        detail: `Provider '${runtime.driver}' does not support voice conversations.`,
+                      });
+                    }
+                    const ensuredThread = yield* runtime.ensureThread({
+                      threadId: input.threadId,
+                      title: thread.title,
+                      modelSelection: thread.modelSelection,
+                      runtimePolicy,
+                      providerSessionId: runtime.providerSessionId,
+                    });
+                    const now = yield* DateTime.now;
+                    yield* eventSink.write({
+                      events: [
+                        {
+                          id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                          type: "provider-thread.updated",
+                          threadId: input.threadId,
+                          driver: adapter.driver,
+                          providerInstanceId: thread.modelSelection.instanceId,
+                          occurredAt: now,
+                          payload: ensuredThread,
+                        },
+                      ],
+                    });
+                    return {
+                      runtime,
+                      entry,
+                      providerThread: ensuredThread,
+                      thread,
+                      runtimePolicy,
+                      needsResume: false,
+                    } as const;
+                  }
+
+                  const providerThread = projection.providerThreads.find(
+                    (candidate) => candidate.id === thread.activeProviderThreadId,
+                  );
+                  const native = providerThread?.nativeThreadRef;
+                  if (
+                    !providerThread?.providerSessionId ||
+                    !native?.nativeId ||
+                    native.driver !== "codex" ||
+                    native.strength !== "strong" ||
+                    providerThread.appThreadId !== input.threadId ||
+                    providerThread.providerInstanceId !== thread.modelSelection.instanceId ||
+                    !["idle", "active", "not_loaded"].includes(providerThread.status)
+                  ) {
+                    return yield* new ProviderVoiceSessionError({
+                      threadId: input.threadId,
+                      detail: "Voice conversations require an active Codex thread.",
+                    });
+                  }
+                  // Idle cleanup removes the live session. Resume only this thread's existing native
+                  // identity under the project's current policy, without creating a turn or a prompt.
+                  const saved = projection.providerSessions.find(
+                    (session) => session.id === providerThread.providerSessionId,
+                  );
+                  const runtime = yield* manager.open({
+                    threadId: input.threadId,
+                    providerSessionId: providerThread.providerSessionId,
+                    modelSelection: thread.modelSelection,
+                    runtimePolicy,
+                    expectedDriver: native.driver,
+                    initialNativeThreadId: native.nativeId,
+                    ...(saved ? { resumeFromSession: saved } : {}),
+                    ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+                      ? {}
+                      : {
+                          initialProviderItemIdentityVersion:
+                            providerThread.nativeMetadata.itemIdentityVersion,
+                        }),
+                  });
+                  const entry = (yield* Ref.get(sessions)).get(
+                    sessionKey(runtime.providerSessionId),
+                  );
+                  if (!entry || entry.exposedRuntime !== runtime) {
+                    return yield* new ProviderVoiceSessionError({
+                      threadId: input.threadId,
+                      detail: "The Codex session changed. Try starting voice again.",
+                    });
+                  }
+                  if (!runtime.startVoiceSession) {
+                    return yield* new ProviderVoiceSessionError({
+                      threadId: input.threadId,
+                      detail: `Provider '${runtime.driver}' does not support voice conversations.`,
+                    });
+                  }
+                  return {
+                    runtime,
+                    entry,
+                    providerThread,
+                    thread,
+                    runtimePolicy,
+                    needsResume: true,
+                  } as const;
+                }),
+              );
+              const { runtime, entry, providerThread, thread, runtimePolicy, needsResume } =
+                prepared;
+              const startVoice = runtime.startVoiceSession;
+              if (!startVoice) {
+                return yield* new ProviderVoiceSessionError({
+                  threadId: input.threadId,
+                  detail: `Provider '${runtime.driver}' does not support voice conversations.`,
+                });
+              }
+              const providerSessionId = runtime.providerSessionId;
+              const voiceOrdinal = nextVoiceOrdinal--;
+              yield* holdThreadLoaded({
+                providerSessionId,
+                threadId: input.threadId,
+                providerThread,
+              });
+              yield* Effect.acquireRelease(
+                markBusy(
+                  providerSessionId,
+                  busyTurnKey(providerThread.id, voiceOrdinal),
+                  entry.runtime,
+                ).pipe(
+                  Effect.flatMap((marked) =>
+                    marked
+                      ? Effect.void
+                      : Effect.fail(
+                          new ProviderVoiceSessionError({
+                            threadId: input.threadId,
+                            detail:
+                              "The provider session was released while voice started. Try again.",
+                          }),
+                        ),
+                  ),
+                ),
+                () =>
+                  markIdle(providerSessionId, providerThread.id, voiceOrdinal).pipe(Effect.ignore),
+              );
+              const loadedThread = needsResume
+                ? yield* runtime.resumeThread({
+                    providerThread,
+                    threadId: input.threadId,
+                    modelSelection: thread.modelSelection,
+                    runtimePolicy,
+                  })
+                : providerThread;
+              return startVoice({
+                providerThread: loadedThread,
+                offerSdp: input.offerSdp,
+              });
+            }),
+          ).pipe(
+            Stream.mapError((cause) =>
+              cause._tag === "ProviderVoiceSessionError"
+                ? cause
+                : new ProviderVoiceSessionError({
+                    threadId: input.threadId,
+                    detail:
+                      cause._tag === "ProviderAdapterProtocolError"
+                        ? cause.detail
+                        : "The voice conversation could not continue.",
+                    cause,
+                  }),
+            ),
+          ),
         shutdown,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
@@ -4113,6 +4346,7 @@ export const layerWithOptions = (
             Stream.changes,
           ),
       } satisfies ProviderSessionManagerV2Shape);
+      return manager;
     }),
   );
 

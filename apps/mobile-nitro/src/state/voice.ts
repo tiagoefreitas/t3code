@@ -2,6 +2,7 @@ import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   cancelEnvironmentSpeechModelDownload,
+  cloudDictationReady,
   getCloudSpeechKeys,
   getCloudSpeechModels,
   getEnvironmentSpeechModels,
@@ -9,7 +10,7 @@ import {
   installEnvironmentSpeechModel,
   prewarmEnvironmentSpeech,
   removeEnvironmentSpeechModel,
-  requireCloudSpeechKey,
+  requireCloudDictation,
   selectEnvironmentSpeechModel,
   setCloudSpeechKey,
   transcribeCloudPcm,
@@ -20,6 +21,7 @@ import {
   AuthOrchestrationOperateScope,
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   type CloudSpeechModelId,
+  type CloudDictationProvider,
   type CloudSpeechProvider,
   type EnvironmentId,
   type SettingsSecretValue,
@@ -73,7 +75,7 @@ export type CloudVoiceDestination = Extract<VoiceTranscriptionDestination, { kin
 
 function cloudVoiceDestination(
   environmentId: EnvironmentId,
-  provider: CloudSpeechProvider,
+  provider: CloudDictationProvider,
   model?: CloudSpeechModelId,
 ): CloudVoiceDestination | null {
   if (provider === "openrouter") {
@@ -84,7 +86,7 @@ function cloudVoiceDestination(
 
 export async function chooseVoiceDestination(
   environmentId: EnvironmentId | null,
-  provider?: CloudSpeechProvider,
+  provider?: CloudDictationProvider,
   model?: CloudSpeechModelId,
 ): Promise<void> {
   choiceRevision++;
@@ -103,7 +105,7 @@ export async function chooseVoiceDestination(
 
 export function pendingCloudVoiceChoice(
   id: EnvironmentId,
-  provider: CloudSpeechProvider,
+  provider: CloudDictationProvider,
   model?: CloudSpeechModelId,
 ): () => Promise<void> {
   const revision = ++choiceRevision;
@@ -112,7 +114,9 @@ export function pendingCloudVoiceChoice(
   };
 }
 
-const makeVoiceConnections = (capability: "voiceTranscription" | "cloudVoiceTranscription") =>
+const makeVoiceConnections = (
+  capability: "voiceTranscription" | "cloudVoiceTranscription" | "codexSubscriptionDictation",
+) =>
   Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get): PreparedConnection | null => {
       const presentation = get(environmentPresentations.presentationAtom(environmentId));
@@ -135,6 +139,7 @@ export const voiceConnectionAtom = makeVoiceConnections("voiceTranscription");
 
 /** The environment's prepared connection while it can proxy cloud speech transcription. */
 export const cloudVoiceConnectionAtom = makeVoiceConnections("cloudVoiceTranscription");
+export const codexVoiceConnectionAtom = makeVoiceConnections("codexSubscriptionDictation");
 
 function refreshOnActive(refresh: () => void) {
   return onAppStateChange((state) => {
@@ -149,7 +154,8 @@ export const dictationEnabledAtom = Atom.make((get) => {
   if (destination.kind === "cloud") {
     const keysAtom = cloudVoiceKeysAtom(destination.environmentId);
     const keys = get(keysAtom);
-    if (!AsyncResult.isSuccess(keys) || keys.value?.[destination.provider]) return true;
+    if (!AsyncResult.isSuccess(keys) || cloudDictationReady(keys.value, destination.provider))
+      return true;
     if (!keys.waiting) get.addFinalizer(refreshOnActive(() => get.refresh(keysAtom)));
     return false;
   }
@@ -216,7 +222,7 @@ function makeEnvironmentTranscriber(
     canSend,
     prepare: async (signal) => {
       if (provider) {
-        await runSpeech(requireCloudSpeechKey(prepared, provider), signal, canSend);
+        await runSpeech(requireCloudDictation(prepared, provider), signal, canSend);
         return "auto";
       }
       const status = await runSpeech(getEnvironmentSpeechStatus(prepared), signal, canSend);
@@ -274,9 +280,13 @@ export const voiceRouteAtom = Atom.make((get) => {
   const grant = get(voiceGrantAtom);
   if (!grant) return null;
   const cloud = grant.destination.kind === "cloud" ? grant.destination : undefined;
-  const connectionAtom = (cloud ? cloudVoiceConnectionAtom : voiceConnectionAtom)(
-    grant.destination.environmentId,
-  );
+  const connectionAtom = (
+    cloud?.provider === "codex"
+      ? codexVoiceConnectionAtom
+      : cloud
+        ? cloudVoiceConnectionAtom
+        : voiceConnectionAtom
+  )(grant.destination.environmentId);
   const connection = get(connectionAtom);
   const registry = get.registry;
   return {

@@ -6,13 +6,12 @@ import {
   throwIfVoiceTranscriptionAborted,
   type VoiceTranscriber,
 } from "@t3tools/client-runtime/voice-input";
-import type { SpeechPcm } from "@t3tools/shared/speech";
 
 export function createEnvironmentTranscriber(input: {
   readonly canSend: () => boolean;
   readonly prepare: (signal: AbortSignal) => Promise<string>;
   readonly decode: (uri: string) => Promise<Uint8Array>;
-  readonly upload: (pcm: SpeechPcm, signal: AbortSignal) => Promise<string>;
+  readonly upload: (pcm: { readonly s16le: Uint8Array }, signal: AbortSignal) => Promise<string>;
 }): VoiceTranscriber {
   function check(signal: AbortSignal) {
     throwIfVoiceTranscriptionAborted(signal);

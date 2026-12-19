@@ -49,6 +49,7 @@ export class DesktopEnvironment extends Context.Service<
     readonly desktopSettingsPath: string;
     readonly clientSettingsPath: string;
     readonly savedEnvironmentRegistryPath: string;
+    readonly isVoiceDesktop: boolean;
     readonly serverSettingsPath: string;
     readonly logDir: string;
     readonly browserArtifactsDir: string;
@@ -86,7 +87,7 @@ export class DesktopEnvironment extends Context.Service<
   }
 >()("@t3tools/desktop/app/DesktopEnvironment") {}
 
-const APP_BASE_NAME = "T3 Code";
+const APP_BASE_NAME = "T3 Code Voice";
 
 function resolveDesktopAppStageLabel(input: {
   readonly isDevelopment: boolean;
@@ -107,7 +108,7 @@ export function resolveDesktopAppBranding(input: {
   return {
     baseName: APP_BASE_NAME,
     stageLabel,
-    displayName: `${APP_BASE_NAME} (${stageLabel})`,
+    displayName: input.isDevelopment ? `${APP_BASE_NAME} (${stageLabel})` : APP_BASE_NAME,
   };
 }
 
@@ -184,6 +185,16 @@ const make = Effect.fn("desktop.environment.make")(function* (
     "applications",
   );
   const resourcesPath = input.resourcesPath;
+  const isVoiceDesktop =
+    input.isPackaged &&
+    input.platform === "darwin" &&
+    Option.getOrNull(config.appUserModelIdOverride) === "com.t3tools.t3code.voice.mac";
+  // The host and the Voice client may be running at the same time. Only the server
+  // owns the shared database. Window state, client preferences and Keychain data
+  // must never be written back to the other Electron app's profile.
+  const preferencesDir = isVoiceDesktop
+    ? path.join(appDataDirectory, "code-voice-v2", "voice-client")
+    : stateDir;
 
   return DesktopEnvironment.of({
     path,
@@ -199,12 +210,13 @@ const make = Effect.fn("desktop.environment.make")(function* (
     appDataDirectory,
     baseDir,
     stateDir,
-    desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
-    clientSettingsPath: path.join(stateDir, "client-settings.json"),
-    savedEnvironmentRegistryPath: path.join(stateDir, "saved-environments.json"),
+    desktopSettingsPath: path.join(preferencesDir, "desktop-settings.json"),
+    clientSettingsPath: path.join(preferencesDir, "client-settings.json"),
+    savedEnvironmentRegistryPath: path.join(preferencesDir, "saved-environments.json"),
+    isVoiceDesktop,
     serverSettingsPath: path.join(stateDir, "settings.json"),
-    logDir: path.join(stateDir, "logs"),
-    browserArtifactsDir: path.join(stateDir, "browser-artifacts"),
+    logDir: path.join(preferencesDir, "logs"),
+    browserArtifactsDir: path.join(preferencesDir, "browser-artifacts"),
     rootDir,
     appRoot,
     serverRoot,

@@ -20,6 +20,7 @@ import { createVoiceRecorder } from "../../native/voiceRecorder";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { getNativeShowcaseScene } from "../showcase/nativeShowcaseScene";
 import {
+  cloudDictationReady,
   voiceInputBlocksSubmission,
   type VoiceTranscriber,
 } from "@t3tools/client-runtime/voice-input";
@@ -29,10 +30,13 @@ import { VoiceInputSession } from "./voiceInputSession";
 import { createVoiceRecordingPermission } from "./voiceRecordingPermission";
 import {
   cloudVoiceKeysAtom,
+  codexVoiceConnectionAtom,
   voiceGrantAtom,
   voiceRouteAtom,
   voiceSpeechStatusAtom,
 } from "./voiceDestination";
+import { directCodexDictationAtom, directCodexSignedInAtom } from "../voice-mode/directCodexAuth";
+import { macVoiceEnabledAtom } from "../voice-mode/macVoiceAvailability";
 import { subscribeAppActive } from "../../lib/appState";
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import {
@@ -76,12 +80,24 @@ const dictationEnabledAtom = Atom.make((get) => {
   const preferences = get(mobilePreferencesAtom);
   if (!AsyncResult.isSuccess(preferences) || preferences.value.dictationEnabled === false)
     return false;
+  if (get(directCodexDictationAtom)) {
+    return get(directCodexSignedInAtom);
+  }
   const destination = get(voiceGrantAtom)?.destination;
   if (!destination) return true;
   if (destination.kind === "cloud") {
+    if (destination.provider === "codex" && get(macVoiceEnabledAtom(destination.environmentId)))
+      return true;
+    if (
+      destination.provider === "codex" &&
+      get(codexVoiceConnectionAtom(destination.environmentId)) === null &&
+      get(directCodexSignedInAtom)
+    )
+      return true;
     const keysAtom = cloudVoiceKeysAtom(destination.environmentId);
     const keys = get(keysAtom);
-    if (!AsyncResult.isSuccess(keys) || keys.value?.[destination.provider]) return true;
+    if (!AsyncResult.isSuccess(keys) || cloudDictationReady(keys.value, destination.provider))
+      return true;
     if (!keys.waiting) get.addFinalizer(subscribeAppActive(() => get.refresh(keysAtom)));
     return false;
   }

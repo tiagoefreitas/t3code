@@ -112,7 +112,9 @@ function queueWorkflowStatesEqual(
       (queued, index) =>
         queued.run === right.queuedRuns[index]!.run &&
         queued.stopBlocksPromotion === right.queuedRuns[index]!.stopBlocksPromotion &&
-        queued.message === right.queuedRuns[index]!.message,
+        queued.message === right.queuedRuns[index]!.message &&
+        queued.pinnedProviderInstanceId === right.queuedRuns[index]!.pinnedProviderInstanceId &&
+        queued.usageLimitBlocked === right.queuedRuns[index]!.usageLimitBlocked,
     )
   );
 }

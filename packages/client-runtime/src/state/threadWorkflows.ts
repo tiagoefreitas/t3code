@@ -6,6 +6,12 @@ import {
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+  usageLimitBlockedRun,
+} from "@t3tools/shared/orchestrationV2ThreadError";
+import * as DateTime from "effect/DateTime";
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -37,6 +43,10 @@ export interface QueuedThreadRun {
   readonly startsOwnTurn: boolean;
   /** Carries the attribution a sent message shows: automation, agent sender, or guest. */
   readonly message?: Message;
+  /** Set when the queued run is pinned to a different provider than the thread's current pick. */
+  readonly pinnedProviderInstanceId?: Run["providerInstanceId"];
+  /** True when the queued run's target provider is currently held behind a usage limit on this thread. */
+  readonly usageLimitBlocked?: boolean;
 }
 
 export interface ThreadQueueWorkflowState {
@@ -206,6 +216,40 @@ export function deriveThreadQueueWorkflowState(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
     );
   const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
+  const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+  const threadInstanceId = projection.thread.modelSelection?.instanceId;
+  const latestRunId = latestExecutedRun(projection.runs)?.id ?? null;
+  const usageLimitBlockedByProvider = new Map<Run["providerInstanceId"], boolean>();
+  const isProviderUsageLimitBlocked = (providerInstanceId: Run["providerInstanceId"]): boolean => {
+    const cached = usageLimitBlockedByProvider.get(providerInstanceId);
+    if (cached !== undefined) return cached;
+    let latestSession: ProviderSession | undefined;
+    for (const session of projection.providerSessions) {
+      if (
+        session.providerInstanceId === providerInstanceId &&
+        (latestSession === undefined ||
+          DateTime.isGreaterThan(session.updatedAt, latestSession.updatedAt))
+      ) {
+        latestSession = session;
+      }
+    }
+    const limited = usageLimitBlockedRun(
+      projection.runs.filter((candidate) => candidate.providerInstanceId === providerInstanceId),
+      projection.turnItems,
+      latestSession?.lastError ?? null,
+    );
+    let blocked = false;
+    if (limited !== null) {
+      if (latestRunId === limited.id) {
+        blocked = true;
+      } else {
+        const resetAt = latestRootProviderFailure(limited, projection.turnItems)?.resetAt;
+        blocked = resetAt != null && Date.parse(resetAt) > nowMs;
+      }
+    }
+    usageLimitBlockedByProvider.set(providerInstanceId, blocked);
+    return blocked;
+  };
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
     (left, right) =>
@@ -213,6 +257,19 @@ export function deriveThreadQueueWorkflowState(
       left.ordinal - right.ordinal,
   ).map((run) => {
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    const followsThread = message?.followsThreadSelection === true;
+    const effectiveInstanceId = followsThread
+      ? (threadInstanceId ?? run.modelSelection?.instanceId ?? run.providerInstanceId)
+      : (run.modelSelection?.instanceId ?? run.providerInstanceId);
+    const pinnedProviderInstanceId =
+      !followsThread &&
+      effectiveInstanceId !== undefined &&
+      threadInstanceId !== undefined &&
+      effectiveInstanceId !== threadInstanceId
+        ? effectiveInstanceId
+        : undefined;
+    const usageLimitBlocked =
+      effectiveInstanceId !== undefined && isProviderUsageLimitBlocked(effectiveInstanceId);
     return {
       run,
       // A queued guest message shows the guest's words; the agent still gets the attributed text.
@@ -223,6 +280,8 @@ export function deriveThreadQueueWorkflowState(
       startsOwnTurn: run.freshContext === true || run.outputSchema !== undefined,
       ...(message?.context ? { context: message.context } : {}),
       ...(message ? { message } : {}),
+      ...(pinnedProviderInstanceId !== undefined ? { pinnedProviderInstanceId } : {}),
+      ...(usageLimitBlocked ? { usageLimitBlocked: true } : {}),
     };
   });
 

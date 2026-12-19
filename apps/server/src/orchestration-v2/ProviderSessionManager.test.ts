@@ -66,6 +66,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import { layerRealGit } from "./ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -450,6 +451,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
     readonly interruptTurn?: Effect.Effect<void>;
+    readonly startVoiceSession?: Effect.Effect<void>;
+    readonly ensureThread?: (
+      input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
+    ) => Effect.Effect<OrchestrationV2ProviderThread>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
     readonly archive?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
@@ -582,7 +587,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             : {
                 hasPendingBackgroundWorkForThread: () => options.hasPendingBackgroundWorkForThread!,
               }),
-          ensureThread: () => unimplemented("ensureThread unused in test"),
+          ensureThread: (threadInput) =>
+            options.ensureThread
+              ? options.ensureThread(threadInput)
+              : unimplemented("ensureThread unused in test"),
           resumeThread: (threadInput) =>
             Ref.update(state, (current) => ({
               ...current,
@@ -618,6 +626,15 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ),
               Effect.andThen(archive === true ? (options.archive ?? Effect.void) : Effect.void),
             ),
+          ...(options.startVoiceSession === undefined
+            ? {}
+            : {
+                startVoiceSession: () =>
+                  Stream.fromEffect(options.startVoiceSession!).pipe(
+                    Stream.drain,
+                    Stream.concat(Stream.never),
+                  ),
+              }),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
           rollbackThread: () => unimplemented("rollbackThread unused in test"),
@@ -660,6 +677,10 @@ function layerTest(input: {
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
   readonly interruptTurn?: Effect.Effect<void>;
+  readonly startVoiceSession?: Effect.Effect<void>;
+  readonly ensureThread?: (
+    input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
+  ) => Effect.Effect<OrchestrationV2ProviderThread>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
   readonly archive?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
@@ -729,6 +750,10 @@ function layerTest(input: {
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
+      ...(input.startVoiceSession === undefined
+        ? {}
+        : { startVoiceSession: input.startVoiceSession }),
+      ...(input.ensureThread === undefined ? {} : { ensureThread: input.ensureThread }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
       ...(input.archive === undefined ? {} : { archive: input.archive }),
@@ -802,6 +827,7 @@ function layerTest(input: {
           layerConfiguredEventSink,
           IdAllocator.layer,
           layerProviderEventIngestorTest,
+          Layer.succeed(RuntimePolicyV2, { resolve: () => Effect.succeed(runtimePolicy) }),
           layerConfiguredMcpRegistry,
           layerTestStores,
           input.installationGateLayer ?? ProviderInstallationGate.layer,
@@ -2405,6 +2431,142 @@ it.effect(
           }),
         ),
         Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "protects the provider session while voice streams and restores idle release after disconnect",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const started = yield* Queue.unbounded<void>();
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const allocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("voice-idle-test");
+        const providerSessionId = yield* allocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator: allocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* sink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator: allocator, threadId, now }),
+            {
+              id: yield* allocator.allocate.event({ threadId }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const voice = yield* manager
+          .startVoiceSession({ threadId, offerSdp: "offer" })
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* Queue.take(started);
+        assert.equal((yield* Ref.get(state)).resumeCount, 1);
+        yield* TestClock.adjust("2 seconds");
+        assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+        yield* Fiber.interrupt(voice);
+        yield* TestClock.adjust("2 seconds");
+        assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        const resumed = yield* manager
+          .startVoiceSession({ threadId, offerSdp: "second offer" })
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* Queue.take(started);
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.equal((yield* Ref.get(state)).resumeCount, 2);
+        yield* Fiber.interrupt(resumed);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            startVoiceSession: Queue.offer(started, undefined).pipe(Effect.asVoid),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 starts voice on an empty Codex thread without prior messages",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const started = yield* Queue.unbounded<void>();
+      const ensured = yield* Ref.make(0);
+      let capturedAllocator!: IdAllocator.IdAllocatorV2["Service"];
+      return yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const allocator = yield* IdAllocator.IdAllocatorV2;
+        capturedAllocator = allocator;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("voice-empty-thread-test");
+        const created = yield* makeThreadCreatedEvent({ idAllocator: allocator, threadId, now });
+        yield* sink.write({
+          events: [{ ...created, payload: { ...created.payload, activeProviderThreadId: null } }],
+        });
+        const before = yield* projectionStore.getThread(threadId);
+        assert.isNull(before.activeProviderThreadId);
+
+        const voice = yield* manager
+          .startVoiceSession({ threadId, offerSdp: "empty-offer" })
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* Queue.take(started);
+        assert.equal(yield* Ref.get(ensured), 1);
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+        assert.equal((yield* Ref.get(state)).resumeCount, 0);
+        const after = yield* projectionStore.getThread(threadId);
+        assert.isNotNull(after.activeProviderThreadId);
+
+        yield* TestClock.adjust("2 seconds");
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+        yield* Fiber.interrupt(voice);
+        yield* TestClock.adjust("2 seconds");
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            ensureThread: (threadInput) =>
+              Effect.gen(function* () {
+                yield* Ref.update(ensured, (count) => count + 1);
+                const now = yield* DateTime.now;
+                const providerSessionId =
+                  threadInput.providerSessionId ??
+                  (yield* capturedAllocator.allocate
+                    .providerSession({
+                      providerInstanceId: modelSelection.instanceId,
+                      threadId: threadInput.threadId,
+                    })
+                    .pipe(Effect.orDie));
+                return makeProviderThread({
+                  idAllocator: capturedAllocator,
+                  threadId: threadInput.threadId,
+                  providerSessionId,
+                  now,
+                });
+              }),
+            startVoiceSession: Queue.offer(started, undefined).pipe(Effect.asVoid),
+          }),
+        ),
       );
     }),
 );

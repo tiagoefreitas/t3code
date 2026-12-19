@@ -43,10 +43,12 @@ import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
+import { useAtomValue } from "@effect/atom-react";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
 import { cn } from "~/lib/utils";
@@ -125,7 +127,11 @@ export function QueuedRunsControl({
   const projection = useQuietThreadProjection(
     scopeThreadRef(props.environmentId, props.threadId),
   )?.projection;
+  const environmentProviders = useAtomValue(
+    serverEnvironment.providersValueAtom(props.environmentId),
+  );
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
+  const editQueued = useAtomCommand(threadEnvironment.editQueuedRun);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
@@ -158,29 +164,47 @@ export function QueuedRunsControl({
   const optimisticQueued = props.optimisticMessages.filter(
     (message) => message.inputIntent === "queued_turn" && !acknowledgedMessageIds.has(message.id),
   );
+  const providerLabel = (instanceId: string | undefined): string => {
+    if (!instanceId) return gt`current model`;
+    return (
+      environmentProviders?.find((provider) => provider.instanceId === instanceId)?.displayName ??
+      instanceId
+    );
+  };
+  const currentThreadModelSelection = projection?.thread.modelSelection ?? null;
+  const currentProviderLabel = providerLabel(currentThreadModelSelection?.instanceId);
   const items = [
-    ...queued.map(({ run, text, attachments, context, message }, serverIndex) => ({
-      key: run.id,
-      message,
-      runId: run.id,
-      messageId: run.userMessageId,
-      startsOwnTurn: queued[serverIndex]!.startsOwnTurn,
-      stopBlocksPromotion: queued[serverIndex]!.stopBlocksPromotion,
-      serverIndex,
-      text,
-      // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
-      editable: context?.guest === undefined,
-      attachments,
-      thumbnails: attachments.filter(isImageAttachment).map<ChatImageAttachment>((attachment) => {
-        const previewUrl = queuedImageUrlById.get(attachment.id);
-        return {
-          ...attachment,
-          type: "image",
-          ...(previewUrl ? { previewUrl } : {}),
-        };
+    ...queued.map(
+      (
+        { run, text, attachments, context, message, pinnedProviderInstanceId, usageLimitBlocked },
+        serverIndex,
+      ) => ({
+        key: run.id,
+        message,
+        runId: run.id,
+        messageId: run.userMessageId,
+        startsOwnTurn: queued[serverIndex]!.startsOwnTurn,
+        stopBlocksPromotion: queued[serverIndex]!.stopBlocksPromotion,
+        serverIndex,
+        text,
+        // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
+        editable: context?.guest === undefined,
+        pinnedProviderInstanceId,
+        usageLimitBlocked: usageLimitBlocked === true,
+        targetProviderInstanceId:
+          pinnedProviderInstanceId ?? run.modelSelection?.instanceId ?? run.providerInstanceId,
+        attachments,
+        thumbnails: attachments.filter(isImageAttachment).map<ChatImageAttachment>((attachment) => {
+          const previewUrl = queuedImageUrlById.get(attachment.id);
+          return {
+            ...attachment,
+            type: "image",
+            ...(previewUrl ? { previewUrl } : {}),
+          };
+        }),
+        pending: false,
       }),
-      pending: false,
-    })),
+    ),
     ...optimisticQueued.map((message) => ({
       key: message.id,
       message: undefined,
@@ -191,11 +215,48 @@ export function QueuedRunsControl({
       serverIndex: null,
       text: message.text,
       editable: true,
+      pinnedProviderInstanceId: undefined,
+      usageLimitBlocked: false,
+      targetProviderInstanceId: undefined,
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       pending: true,
     })),
   ];
+
+  const switchQueuedRunToCurrentModel = async (queuedRunId: RunId, text: string) => {
+    if (!currentThreadModelSelection || steerInFlightRef.current) return;
+    steerInFlightRef.current = true;
+    setBusyRunId(queuedRunId);
+    const result = await editQueued({
+      environmentId: props.environmentId,
+      input: {
+        threadId: props.threadId,
+        runId: queuedRunId,
+        text,
+        modelSelection: currentThreadModelSelection,
+      },
+    });
+    if (result._tag === "Success" && workflow?.canSendNow && !props.workspaceMissing) {
+      await resume({
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, runId: queuedRunId },
+      });
+    }
+    steerInFlightRef.current = false;
+    setBusyRunId(null);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add({
+        type: "error",
+        title: m(msg("Could not save the queued message")),
+        description:
+          error instanceof Error
+            ? (thrownErrorMessage(error, m) ?? error.message)
+            : m(msg("An error occurred.")),
+      });
+    }
+  };
 
   const sendQueuedMessage = async (queuedRunId: RunId) => {
     const startsOwnTurn = queued.some(
@@ -356,6 +417,40 @@ export function QueuedRunsControl({
                 onOpenThread={props.onOpenThread}
                 onImageExpand={props.onImageExpand}
               >
+                {item.usageLimitBlocked || item.pinnedProviderInstanceId !== undefined ? (
+                  <span
+                    className={cn(
+                      "px-1 text-2xs",
+                      item.usageLimitBlocked ? "text-warning" : "text-muted-foreground",
+                    )}
+                  >
+                    {item.usageLimitBlocked
+                      ? gt`Waiting on ${{ provider: providerLabel(item.targetProviderInstanceId) }} limit`
+                      : gt`Pinned to ${{ provider: providerLabel(item.pinnedProviderInstanceId) }}`}
+                  </span>
+                ) : null}
+                {props.canOperateThread &&
+                !isEditing &&
+                item.runId !== null &&
+                item.editable &&
+                item.pinnedProviderInstanceId !== undefined &&
+                currentThreadModelSelection !== null ? (
+                  <Button
+                    size="xs"
+                    variant="ghost-muted"
+                    disabled={busyRunId !== null}
+                    onClick={() => {
+                      if (item.runId !== null) {
+                        void switchQueuedRunToCurrentModel(
+                          item.runId,
+                          item.message?.text ?? item.text,
+                        );
+                      }
+                    }}
+                  >
+                    {gt`Use ${{ provider: currentProviderLabel }}`}
+                  </Button>
+                ) : null}
                 {props.canOperateThread &&
                 item.serverIndex !== null &&
                 queued.length > 1 &&

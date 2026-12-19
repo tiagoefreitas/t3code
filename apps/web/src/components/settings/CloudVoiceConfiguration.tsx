@@ -44,6 +44,7 @@ import {
 } from "../../speech/voiceConsent";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
+import { useDesktopDictationHost } from "../../voice/macVoice";
 import { Button } from "../ui/button";
 import { CatalogCombobox } from "./CatalogCombobox";
 import {
@@ -497,6 +498,89 @@ export function CloudVoiceConfiguration({
                 </T>
               </Button>
             ) : null)}
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+/** A subscription grant lives on this device. It never writes a provider key. */
+export function CodexDictationConfiguration({
+  environment,
+  close,
+}: {
+  environment: Pick<EnvironmentPresentation, "environmentId" | "label" | "serverConfig">;
+  close: () => void;
+}) {
+  const gt = useGT();
+  const id = environment.environmentId;
+  const connection = Option.getOrNull(usePreparedConnection(id));
+  const canUse = useEnvironmentScope(id, AuthOrchestrationOperateScope);
+  const helper = useDesktopDictationHost() === id;
+  const connected =
+    canUse &&
+    connection !== null &&
+    (helper ||
+      environment.serverConfig?.environment.capabilities.codexSubscriptionDictation === true);
+  const [presence, refresh] = useCloudRead(
+    connected && !helper ? connection : null,
+    getCloudSpeechKeys,
+  );
+  const ready =
+    connected &&
+    (helper ||
+      (AsyncResult.isSuccess(presence) &&
+        !presence.waiting &&
+        presence.value?.codexSubscription === true));
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) close();
+      }}
+    >
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>{gt`Use Codex for dictation?`}</DialogTitle>
+          <DialogDescription>
+            {gt`Finished recordings go through ${{ environment: environment.label }} to OpenAI using its default Codex subscription. No API key is needed. You can change this setting at any time.`}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <p role="status">
+            {!connected
+              ? gt`Connect to ${{ environment: environment.label }} to use Codex dictation.`
+              : helper
+                ? gt`OpenAI transcribes completed recordings in the language you speak.`
+                : presence.waiting || AsyncResult.isInitial(presence)
+                  ? gt`Checking…`
+                  : ready
+                    ? gt`OpenAI transcribes completed recordings in the language you speak.`
+                    : AsyncResult.isFailure(presence)
+                      ? gt`Could not check the Codex subscription.`
+                      : gt`Sign in with ChatGPT in Codex on ${{ environment: environment.label }}.`}
+          </p>
+        </DialogPanel>
+        <DialogFooter>
+          <Button type="button" size="sm" variant="outline" onClick={close}>
+            <T>Cancel</T>
+          </Button>
+          {connected && !ready && !presence.waiting ? (
+            <Button type="button" size="sm" onClick={refresh}>
+              <T>Retry</T>
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              disabled={!ready}
+              onClick={() => {
+                if (!ready) return;
+                chooseAudioDestination({ kind: "cloud", environmentId: id, provider: "codex" });
+                close();
+              }}
+            >{gt`Use Codex`}</Button>
+          )}
         </DialogFooter>
       </DialogPopup>
     </Dialog>

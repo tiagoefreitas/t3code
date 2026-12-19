@@ -15,11 +15,28 @@ import {
 } from "../connection/model.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import {
+  cloudDictationReady,
   finishOpenRouterSignIn,
   installEnvironmentSpeechModel,
   startSpeechSynthesis,
   transcribeEnvironmentPcm,
 } from "./environment.ts";
+
+describe("cloud dictation availability", () => {
+  it("allows subscription dictation with no API keys", () => {
+    const subscription = { openai: false, xai: false, codexSubscription: true };
+    expect(cloudDictationReady(subscription, "codex")).toBe(true);
+    expect(cloudDictationReady(subscription, "openai")).toBe(false);
+  });
+
+  it("keeps a legacy or unavailable subscription separate from an OpenAI key", () => {
+    const api = { openai: true, xai: false };
+    expect(cloudDictationReady(api, "openai")).toBe(true);
+    expect(cloudDictationReady(api, "codex")).toBe(false);
+    expect(cloudDictationReady({ ...api, codexSubscription: false }, "codex")).toBe(false);
+    expect(cloudDictationReady(null, "codex")).toBe(false);
+  });
+});
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 const PREPARED: PreparedConnection = {

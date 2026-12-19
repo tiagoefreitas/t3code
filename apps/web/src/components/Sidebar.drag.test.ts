@@ -22,6 +22,7 @@ const thread = (key: string, section: SidebarSection): SidebarListItem => ({
   section,
 });
 const marker = (marker: SidebarListMarker): SidebarListItem => ({ kind: "marker", marker });
+const workingHeader = marker("working-header");
 const pinnedHeader = marker("pinned-header");
 const divider = marker("pinned-divider");
 const settledHeader = marker("settled-header");
@@ -43,7 +44,9 @@ function layout(
       item.kind === "group" || (item.kind === "thread" && item.group !== undefined)
         ? 36 * scale
         : item.kind === "thread"
-          ? (item.section === "pinned" || item.section === "active" ? cardHeight : 36) * scale
+          ? (item.section === "pinned" || item.section === "active" || item.section === "working"
+              ? cardHeight
+              : 36) * scale
           : boundary
             ? 24 * scale
             : (item.marker.endsWith("placeholder") ? 0 : 32) * scale;
@@ -303,6 +306,21 @@ describe("sidebar drag projection", () => {
       "p2",
       sidebarMarkerId("pinned-header"),
     );
+    expect(result.get(sidebarMarkerId("pinned-header"))).toEqual(stationary);
+    expect(result.get("p1")).toEqual({ ...stationary, y: 83 });
+    expect(result.get(sidebarMarkerId("pinned-divider"))).toEqual(stationary);
+    expect(result.get("a1")).toEqual(stationary);
+  });
+
+  it("keeps the leading Working section stationary while reordering pinned rows beneath it", () => {
+    const items = [workingHeader, thread("w1", "working"), ...pinned];
+    const result = preview(
+      { items, settledOrder: [], settledExpanded: true },
+      "p2",
+      sidebarMarkerId("pinned-header"),
+    );
+    expect(result.get(sidebarMarkerId("working-header"))).toEqual(stationary);
+    expect(result.get("w1")).toEqual(stationary);
     expect(result.get(sidebarMarkerId("pinned-header"))).toEqual(stationary);
     expect(result.get("p1")).toEqual({ ...stationary, y: 83 });
     expect(result.get(sidebarMarkerId("pinned-divider"))).toEqual(stationary);

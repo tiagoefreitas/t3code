@@ -10,6 +10,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -190,6 +191,40 @@ describe("DesktopHomeOwner.awaitHomeAvailable", () => {
           yield* Effect.promise(() => new Promise((resolve) => owner.once("exit", resolve)));
         }
         assert.strictEqual(owner.signalCode, "SIGTERM");
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("waits past the release grace when waitIndefinitely is set and stops on quit", () =>
+    withTempHome((userdata) =>
+      Effect.gen(function* () {
+        const lock = new NodeSqlite.DatabaseSync(`${userdata}/server-owner.sqlite`);
+        lock.exec("BEGIN EXCLUSIVE;");
+        const quitting = yield* Ref.make(false);
+        const waiting = yield* Effect.forkChild(
+          DesktopHomeOwner.awaitHomeAvailable({
+            waitIndefinitely: true,
+            isQuitting: Ref.get(quitting),
+          }),
+        );
+        yield* TestClock.adjust("1 minute");
+        lock.close();
+        yield* TestClock.adjust("1 second");
+        assert.isTrue(yield* Fiber.join(waiting));
+
+        const held = new NodeSqlite.DatabaseSync(`${userdata}/server-owner.sqlite`);
+        held.exec("BEGIN EXCLUSIVE;");
+        const cancelled = yield* Effect.forkChild(
+          DesktopHomeOwner.awaitHomeAvailable({
+            waitIndefinitely: true,
+            isQuitting: Ref.get(quitting),
+          }),
+        );
+        yield* TestClock.adjust("20 seconds");
+        yield* Ref.set(quitting, true);
+        yield* TestClock.adjust("1 second");
+        assert.isFalse(yield* Fiber.join(cancelled));
+        held.close();
       }).pipe(Effect.scoped),
     ),
   );

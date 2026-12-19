@@ -7,6 +7,7 @@ import {
   type SpeechSynthesisWord,
 } from "@t3tools/contracts";
 import {
+  ProviderInstanceId,
   CloudSpeechApiKey,
   CloudSpeechError,
   CloudSpeechModel,
@@ -34,6 +35,7 @@ import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import { isEncodableFormat, MAX_SYNTHESIS_BYTES, streamingMp3Encoder } from "./synthesisAudio.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
@@ -236,6 +238,50 @@ function wave(samples: Float32Array) {
   }
   return buffer;
 }
+
+const decodeCloudAudio = (pcm: Uint8Array) =>
+  Effect.try({
+    try: () => decodeSpeechPcm(pcm),
+    catch: () =>
+      new SpeechInvalidAudioError({
+        byteLength: pcm.byteLength,
+        message: "Invalid PCM audio.",
+      }),
+  });
+
+function finishTranscript(text: string, language: string, options: SpeechTranscriptionOptions) {
+  const corrected = applySpeechAliases(text, options.speechCustomWords);
+  return (
+    options.speechRemoveFillerWords
+      ? removeSpeechFillerWords(corrected, language, options.speechCorrectionWord)
+      : corrected
+  ).trim();
+}
+
+export const makeCodexDictation = Effect.fn("CloudSpeech.makeCodexDictation")(function* () {
+  const instances = yield* ProviderInstanceRegistry;
+  // A grant names the environment's default Codex provider. Never fall through to a second
+  // account, an API key, or a different environment if it goes away.
+  const current = Effect.gen(function* () {
+    const instance = yield* instances.getInstance(ProviderInstanceId.make("codex"));
+    if (!instance?.enabled || instance.driverKind !== "codex" || !instance.transcribeDictation)
+      return null;
+    const snapshot = yield* instance.snapshot.getSnapshot;
+    return snapshot.supportsVoice === true ? instance.transcribeDictation : null;
+  });
+  const transcribe = Effect.fn("CloudSpeech.transcribeCodex")(function* (
+    pcm: Uint8Array,
+    options: SpeechTranscriptionOptions,
+  ) {
+    const send = yield* current;
+    if (!send)
+      return yield* new CloudSpeechError({ provider: "codex", reason: "subscription-unavailable" });
+    const samples = yield* decodeCloudAudio(pcm);
+    const text = yield* send(wave(samples));
+    return finishTranscript(text, "auto", options);
+  });
+  return { available: current.pipe(Effect.map((send) => send !== null)), transcribe };
+});
 
 function elevenLabsAudioBody(
   audio: ArrayBuffer,
@@ -810,14 +856,7 @@ export const layer = Layer.effect(
         if (!source) return yield* new CloudSpeechError({ provider, reason: "missing-key" });
         if (provider === "openrouter" && (!model || !isModelId(model)))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
-        const samples = yield* Effect.try({
-          try: () => decodeSpeechPcm(pcm),
-          catch: () =>
-            new SpeechInvalidAudioError({
-              byteLength: pcm.byteLength,
-              message: "Invalid PCM audio.",
-            }),
-        });
+        const samples = yield* decodeCloudAudio(pcm);
         const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
@@ -858,12 +897,7 @@ export const layer = Layer.effect(
         const { text } = yield* HttpClientResponse.schemaBodyJson(
           EnvironmentSpeechTranscriptionResult,
         )(response).pipe(Effect.mapError(unavailable));
-        const corrected = applySpeechAliases(text, options.speechCustomWords);
-        return (
-          options.speechRemoveFillerWords
-            ? removeSpeechFillerWords(corrected, language, options.speechCorrectionWord)
-            : corrected
-        ).trim();
+        return finishTranscript(text, language, options);
       },
       (effect, provider) =>
         effect.pipe(

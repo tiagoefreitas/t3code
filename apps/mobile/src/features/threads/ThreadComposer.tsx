@@ -121,6 +121,18 @@ import { useVoiceInputController } from "../voice-input/useVoiceInputController"
 import { resolveVoiceComposerPresentation } from "../voice-input/voiceInputPresentation";
 import type { ExistingThreadSettingsRouteParams } from "./ThreadSettingsSheet";
 import { perfProbe } from "../development/perf-probe-hooks";
+import { ComposerVoiceModeButton, ComposerVoiceStrip } from "../voice-mode/ComposerVoiceMode";
+import {
+  useVoiceMicrophoneReserved,
+  useVoiceModePhase,
+  useVoiceModeThreadLifecycle,
+} from "../voice-mode/useVoiceMode";
+import {
+  liveVoiceEnabledAtom,
+  threadAudioHost,
+  threadLiveVoiceTransportAtom,
+} from "../voice-mode/macVoiceAvailability";
+import { voiceMode, voiceModeSupported } from "../voice-mode/voiceMode";
 import {
   useThreadSettingsSheetPresentation,
   type NavigationWithFinishTransitioning,
@@ -188,6 +200,8 @@ export interface ThreadComposerProps {
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
   ) => Promise<MessageId | null>;
+  /** Materializes a draft as an empty server thread before starting live voice. */
+  readonly onStartDraftVoice?: () => Promise<void>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
   readonly onHeightChange?: (height: number) => void;
@@ -458,17 +472,77 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     ...(props.onFreshSession === undefined ? {} : { onFreshSession: props.onFreshSession }),
     offersSideChat: props.offersSideChat === true,
   });
+  const voiceTarget = { environmentId: props.environmentId, threadId: props.selectedThread.id };
+  const voicePhase = useVoiceModePhase(voiceTarget);
+  useVoiceModeThreadLifecycle(voiceTarget, props.isDraft === true);
+  const preparingVoiceThreadRef = useRef(false);
+  const [preparingVoiceThread, setPreparingVoiceThread] = useState(false);
+  // Dictation and a voice conversation both need the microphone.
+  const voiceConversationLive = voicePhase !== "idle";
+  const voiceMicrophoneReserved = useVoiceMicrophoneReserved();
   const voiceInput = useVoiceInputController({
     ownerKey: composerDraftKey,
     label: props.selectedThread.title || gt`Untitled thread`,
     readDraftMessage: () => getComposerDraftSnapshot(composerDraftKey).text,
     selection: composerMenu.selection,
     hidden: props.hidden,
+    disabled: voiceMicrophoneReserved,
     onChangeDraftMessage: (text) => setComposerDraftText(composerDraftKey, text),
     onChangeSelection: composerMenu.onSelectionChange,
   });
   const isSubmissionLocked =
     props.interactionLocked === true || queuedEdit?.saving === true || voiceInput.blocksSubmission;
+  const liveVoiceEnabled = useAtomValue(liveVoiceEnabledAtom);
+  const liveVoiceTransport = useAtomValue(threadLiveVoiceTransportAtom(props.environmentId));
+  const bridgeVoiceAccess = liveVoiceTransport === "mac-helper" || liveVoiceTransport === "direct";
+  const voiceProvider = props.serverConfig?.providers.find(
+    (provider) => provider.instanceId === props.selectedThread.providerInstanceId,
+  );
+  const offersVoiceConversation =
+    voiceModeSupported &&
+    (voiceConversationLive ||
+      (liveVoiceEnabled &&
+        (voiceProvider?.supportsVoice === true ||
+          (bridgeVoiceAccess &&
+            (voiceProvider?.driver === "pi" ||
+              voiceProvider?.driver === "codex" ||
+              voiceProvider?.driver === "antigravity" ||
+              voiceProvider?.driver === "claudeAgent") &&
+            voiceProvider.enabled &&
+            voiceProvider.installed))));
+  const viaMac =
+    liveVoiceTransport === "mac-helper" &&
+    threadAudioHost(props.environmentId) !== props.environmentId &&
+    (voiceProvider?.driver !== "codex" || voiceProvider?.supportsVoice !== true);
+  // Live voice can start on both existing threads and brand-new empty/draft threads.
+  const canToggleVoiceConversation =
+    voiceConversationLive ||
+    (props.connectionState === "connected" &&
+      props.canOperateThread &&
+      props.sendBlockedReason == null &&
+      props.interactionLocked !== true &&
+      !modelUnavailable &&
+      !preparingVoiceThread &&
+      !voiceInput.isGloballyBusy &&
+      !voiceMicrophoneReserved &&
+      (!props.isDraft || props.onStartDraftVoice !== undefined));
+  const toggleVoiceConversation = () => {
+    if (voiceConversationLive) {
+      voiceMode.stop();
+      return;
+    }
+    if (props.isDraft) {
+      if (!props.onStartDraftVoice || preparingVoiceThreadRef.current) return;
+      preparingVoiceThreadRef.current = true;
+      setPreparingVoiceThread(true);
+      void props.onStartDraftVoice().finally(() => {
+        preparingVoiceThreadRef.current = false;
+        setPreparingVoiceThread(false);
+      });
+      return;
+    }
+    voiceMode.toggle(voiceTarget);
+  };
   const voicePresentation = resolveVoiceComposerPresentation(voiceInput.state, messages);
   const isRecordingDictation = voiceInput.state.phase === "recording";
   const showDictationLevel =
@@ -500,6 +574,16 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         onDismiss={voiceInput.cancel}
       />
     ) : null;
+  const voiceModeButton = offersVoiceConversation ? (
+    <ComposerVoiceModeButton
+      pi={voiceProvider?.driver === "pi"}
+      viaMac={viaMac}
+      size={usesLargeControls ? "large" : "regular"}
+      phase={voicePhase}
+      disabled={!canToggleVoiceConversation}
+      onPress={toggleVoiceConversation}
+    />
+  ) : null;
   const [compactRowWidth, setCompactRowWidth] = useState(0);
   const compactAttachmentLimit = compactRowWidth >= 500 ? 3 : 1;
   // Animate only while typing; a thread switch or restored draft lands in place.
@@ -867,6 +951,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             {dictationError}
           </ComposerPopoverAnchor>
         ) : null}
+
+        {voiceConversationLive ? (
+          <ComposerVoiceStrip pi={voiceProvider?.driver === "pi"} viaMac={viaMac} />
+        ) : null}
+
         {modelUnavailable ? (
           <Button
             label={gt`Model unavailable. Open model settings.`}
@@ -1155,12 +1244,19 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   {compactControl}
                   {modelControl}
                 </Animated.View>
+                {voiceModeButton}
                 <ComposerDictationButton
                   size={usesLargeControls ? "large" : "regular"}
                   state={voiceInput.state}
                   statusLabel={voicePresentation.statusLabel}
                   isAvailable={voiceInput.isAvailable}
-                  disabled={isSubmissionLocked}
+                  offerSetup={offersVoiceConversation}
+                  disabled={
+                    isSubmissionLocked ||
+                    voiceConversationLive ||
+                    preparingVoiceThread ||
+                    (voiceInput.isGloballyBusy && !voiceInput.isBusy)
+                  }
                   onStart={voiceInput.start}
                   onStop={voiceInput.stop}
                   onCancel={voiceInput.cancel}

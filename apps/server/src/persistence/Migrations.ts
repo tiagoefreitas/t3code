@@ -309,6 +309,20 @@ const makeMigrationLoader = (throughId?: number) =>
 const FIRST_V2_MIGRATION_ID = 55;
 const manifestNames = new Map<number, string>(migrationManifest);
 export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
+
+// Nightly 6171 stops at 136 and refuses a database marked 137. The only change
+// in 137 is a query index. Let regular T3 upgrade a shared home first. Always
+// validate the full history and accept an already upgraded database.
+export function startupMigrationHead(latest: number): number {
+  if (
+    BUILD_MIGRATION_HEAD === 137 &&
+    latest <= 136 &&
+    process.env.T3CODE_VOICE_SHARED_HOME === "1"
+  ) {
+    return 136;
+  }
+  return Math.max(BUILD_MIGRATION_HEAD, latest);
+}
 type MigrationRow = { readonly id: number; readonly name: string };
 
 // A track switch is safe only when this build knows the recorded V2 history. Older
@@ -398,15 +412,13 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
   const { latest: latestRecordedId, preview } = yield* checkMigrations(toMigrationInclusive);
+  const target = toMigrationInclusive ?? startupMigrationHead(latestRecordedId);
   // The desktop waits past its readiness budget until the finished line follows this one.
-  if (preview || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
+  if (preview || latestRecordedId < target) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
   }
   const previewMigrations = preview ? yield* reconcileV2PreviewMigration() : [];
-  const pending = migrationEntries.filter(
-    ([id]) =>
-      id > latestRecordedId && (toMigrationInclusive === undefined || id <= toMigrationInclusive),
-  );
+  const pending = migrationEntries.filter(([id]) => id > latestRecordedId && id <= target);
   // One transaction per migration: an index build on a large database can take minutes, and a
   // restart then resumes after the last finished migration instead of rolling all of them back.
   const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];

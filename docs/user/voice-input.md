@@ -10,9 +10,17 @@ Dictate into the composer, citation comments, diff/file annotations, PR comments
   - **Cloud providers (OpenAI, Grok Voice Transcribe, OpenRouter, ElevenLabs)**: Configure an API key (or [secret reference](./secrets.md)) on an environment to forward recordings to that provider. For OpenRouter you can choose **Sign in with OpenRouter** instead of pasting a key. Dictation starts on a default OpenRouter model; each user can pick another from its live STT catalog in **Settings → Voice**, and T3 Code requests zero data retention.
 - **Mobile (iOS and Android)**: Transcribes on-device by default (iOS 26+ or Android 12+ with compatible Google speech services; first use may download a speech model, then works offline). To transcribe on a paired environment or cloud provider instead, configure **Settings → Voice → Transcribe on**. Keep T3 Code open while dictating on Android.
 
+## Multilingual dictation with Codex
+
+In T3 Code Voice, open **Settings → Voice** on each device where you want to use your subscription. On Mac, open **Transcribe with**. On iPhone, choose your Mac under **Transcribe on** and open **Cloud provider**. Select **Codex subscription** and confirm **Use Codex**. The choice is saved on that device only.
+
+Keep the Mac connected and signed in to ChatGPT through its default Codex provider. When you press **Stop**, the Mac forwards the completed recording to OpenAI using the same transcription service as Codex. You can switch languages within a recording. Language detection is automatic, and the transcript goes into your draft for review. This works independently of live voice conversations.
+
+No separate API key is required. If the Mac is unreachable or the subscription is unavailable, dictation reports an error without sending the audio to another provider. To switch back, choose **This device** on iPhone or your previous local option on Mac.
+
 ## Where settings live
 
-To turn off dictation on this device, open **Settings → Voice**. On web and desktop, choose **Off** under **Transcribe with**. On mobile, turn off **Enable dictation**. This removes the microphone and disables the dictation shortcut. Read aloud stays available.
+To turn off dictation on this device, open **Settings → Voice**. On web and desktop, choose **Off** under **Transcribe with**. On mobile, turn off **Enable dictation**. This disables the dictation shortcut. In threads that support [live conversations](./providers-codex.md#voice-conversations), the microphone stays beside the waveform and opens dictation setup. Read aloud stays available.
 
 **Settings → Voice** shows what most people change: **Transcribe with**, the model in use (with a **Download** button if it isn't on disk yet), **Language**, **Your dictionary**, and **Clean up transcripts**. Everything else is under **Advanced**: Microphone, Recognition, Models, the project dictionary, and cleanup options. Settings search opens **Advanced** for you.
 

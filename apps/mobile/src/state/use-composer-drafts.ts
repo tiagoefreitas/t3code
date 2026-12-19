@@ -2070,6 +2070,28 @@ export function clearComposerDraftContent(
   }
 }
 
+/** Move unsent content to the new thread in one write. Its workspace and model
+ * are now owned by the server, and its attachments are still in use. */
+export function promoteComposerDraft(draftKey: string, threadKey: string): void {
+  if (draftKey === threadKey) return;
+  abortComposerDraftOperations(draftKey);
+  markComposerDraftReset(draftKey);
+  updateComposerDrafts((current) => {
+    const draft = current[draftKey];
+    if (!draft || current[threadKey]) return current;
+    const { [draftKey]: _original, ...next } = current;
+    if (draft.text.length > 0 || draft.attachments.length > 0) {
+      next[threadKey] = {
+        text: draft.text,
+        attachments: draft.attachments,
+        ...(draft.context ? { context: draft.context } : {}),
+        ...(draft.importedShareIds ? { importedShareIds: draft.importedShareIds } : {}),
+      };
+    }
+    return next;
+  });
+}
+
 export function clearComposerDraft(
   draftKey: string,
   options?: { readonly deferAttachmentCleanup?: boolean },

@@ -246,22 +246,111 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
   usageLimits: provider.usageLimits,
 });
 
+// Rolling Antigravity quota reset timestamps are per-account and second-precise.
+const ANTIGRAVITY_RESET_TOLERANCE_MS = 2_000;
+
+function antigravityResetTimes(
+  limits: ServerProviderUsageLimits | undefined,
+): ReadonlyMap<string, number> | null {
+  if (!limits || limits.windows.length === 0) return null;
+  const resets = new Map<string, number>();
+  for (const window of limits.windows) {
+    if (!window.resetsAt) continue;
+    const ms = Date.parse(window.resetsAt);
+    if (Number.isFinite(ms) && ms > 0) {
+      resets.set(window.id, ms);
+    }
+  }
+  return resets.size > 0 ? resets : null;
+}
+
+function sameAntigravityResets(
+  left: ReadonlyMap<string, number>,
+  right: ReadonlyMap<string, number>,
+): boolean {
+  let overlap = 0;
+  for (const [id, ms] of left) {
+    const other = right.get(id);
+    if (other === undefined) continue;
+    if (Math.abs(ms - other) > ANTIGRAVITY_RESET_TOLERANCE_MS) return false;
+    overlap += 1;
+  }
+  return overlap > 0;
+}
+
 // Include every enabled login, even unreadable workspaces.
 function accountKeyResolver(reports: Iterable<AccountReport>) {
+  const reportList = [...reports];
   const workspaces = new Map<string, Set<string>>();
-  for (const report of reports) {
+  for (const report of reportList) {
     const key = accountKey(report.driver, report.email, report.usageLimits);
     if (key && report.workspaceId) {
       workspaces.set(key, (workspaces.get(key) ?? new Set()).add(report.workspaceId));
     }
   }
-  return (report: AccountReport): string | null => {
+  const resolveExplicit = (report: AccountReport): string | null => {
     const key = accountKey(report.driver, report.email, report.usageLimits);
     if (!key) return null;
     if (report.workspaceId) return `${key}:${report.workspaceId}`;
     const known = workspaces.get(key);
     if (!known) return key;
     return known.size === 1 ? `${key}:${[...known][0]}` : null;
+  };
+
+  // Older macOS Antigravity servers using Keychain omit `auth.email`. Match those
+  // reports against the uniquely matching Antigravity account by active reset timestamps.
+  const identifiedAntigravity: Array<{
+    readonly key: string;
+    readonly resets: ReadonlyMap<string, number>;
+  }> = [];
+  const unidentifiedAntigravity: Array<{
+    readonly resets: ReadonlyMap<string, number>;
+    readonly signature: string;
+  }> = [];
+  for (const report of reportList) {
+    if (report.driver !== "antigravity") continue;
+    const resets = antigravityResetTimes(report.usageLimits);
+    if (!resets) continue;
+    const explicit = resolveExplicit(report);
+    if (explicit) {
+      identifiedAntigravity.push({ key: explicit, resets });
+    } else {
+      const signature = [...resets.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, ms]) => `${id}=${Math.round(ms / 1_000)}`)
+        .join(",");
+      unidentifiedAntigravity.push({ resets, signature });
+    }
+  }
+
+  return (report: AccountReport): string | null => {
+    const explicit = resolveExplicit(report);
+    if (explicit) return explicit;
+    if (report.driver !== "antigravity") return null;
+    const resets = antigravityResetTimes(report.usageLimits);
+    if (!resets) return null;
+
+    const matchingKeys = new Set<string>();
+    for (const candidate of identifiedAntigravity) {
+      if (sameAntigravityResets(resets, candidate.resets)) {
+        matchingKeys.add(candidate.key);
+      }
+    }
+    if (matchingKeys.size === 1) {
+      return [...matchingKeys][0]!;
+    }
+    if (matchingKeys.size > 1) {
+      return null;
+    }
+
+    const matchingUnidentified = unidentifiedAntigravity.filter((candidate) =>
+      sameAntigravityResets(resets, candidate.resets),
+    );
+    if (matchingUnidentified.length > 1) {
+      const canonical = matchingUnidentified.map((candidate) => candidate.signature).sort()[0]!;
+      return `antigravity:resets:${canonical}`;
+    }
+    return null;
   };
 }
 
@@ -408,6 +497,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     const displayName = previous.displayName ?? next.displayName;
     accounts.set(key, {
       ...previous,
+      email: winner.email ?? previous.email ?? next.email,
       displayName:
         hubEmail &&
         displayName?.toLowerCase() === PROVIDER_DISPLAY_NAMES[previous.driver]?.toLowerCase()

@@ -1,4 +1,5 @@
 import { ReadAloudSettingsSection } from "./ReadAloudSettingsSection";
+import { useDesktopDictationHost } from "../../voice/macVoice";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
@@ -19,7 +20,7 @@ import {
   AuthFilesystemReadScope,
   AuthSettingsWriteScope,
   CLOUD_SPEECH_LABELS,
-  CloudSpeechProvider,
+  CloudDictationProvider,
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   DEFAULT_SPEECH_POST_PROCESSING_PROMPT,
   type EnvironmentId,
@@ -120,7 +121,11 @@ import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import { MicrophoneOrderList } from "./MicrophoneOrderList";
 import { MicrophoneTest } from "./MicrophoneTest";
-import { CloudVoiceConfiguration, OpenRouterDictationModel } from "./CloudVoiceConfiguration";
+import {
+  CloudVoiceConfiguration,
+  CodexDictationConfiguration,
+  OpenRouterDictationModel,
+} from "./CloudVoiceConfiguration";
 import { ModelBenchmarks, orderSpeechLanguages } from "./SpeechModelComparison";
 import { languageLabel, SpeechLanguageSelect } from "./SpeechLanguageSelect";
 import { filterSpeechModels, type SpeechModelSort } from "./speechModelBrowser";
@@ -1403,6 +1408,7 @@ export function VoiceSettingsPanel() {
   const settings = useClientSettings();
   const settingsScope = useOptionalSettingsScope();
   const destination = useVoiceTranscriptionDestination();
+  const helperHost = useDesktopDictationHost();
   const appleSpeechLocales = useAppleSpeechLocales();
   const appleSpeechLanguages =
     !appleSpeechLocales.includes(settings.speechLanguage) &&
@@ -1413,9 +1419,12 @@ export function VoiceSettingsPanel() {
   const appleSpeechLabel = appleSpeechAvailable
     ? APPLE_SPEECH_LABEL
     : gt`Apple Speech (unavailable)`;
+  const codexSelected = destination.cloudProvider === "codex";
+  const cloudLabel = (provider: CloudDictationProvider) =>
+    provider === "codex" ? gt`Codex subscription` : CLOUD_SPEECH_LABELS[provider];
   const canManageKey = useEnvironmentScope(destination.environmentId, AuthSettingsWriteScope);
   const [pendingCloud, setPendingCloud] = useState<{
-    provider: CloudSpeechProvider;
+    provider: CloudDictationProvider;
     environmentId: EnvironmentId;
   } | null>(null);
   const { environments } = useEnvironments();
@@ -1467,15 +1476,24 @@ export function VoiceSettingsPanel() {
   }));
   const cloudGroups = environments
     .filter(
-      (environment) => environment.serverConfig?.environment.capabilities.cloudVoiceTranscription,
+      (environment) =>
+        environment.environmentId === helperHost ||
+        environment.serverConfig?.environment.capabilities.cloudVoiceTranscription,
     )
     .map((environment) => ({
       environment,
-      choices: CloudSpeechProvider.literals.map((provider) => ({
-        environment,
-        provider,
-        value: JSON.stringify(["cloud", environment.environmentId, provider]),
-      })),
+      choices: CloudDictationProvider.literals
+        .filter((provider) =>
+          provider === "codex"
+            ? environment.environmentId === helperHost ||
+              environment.serverConfig?.environment.capabilities.codexSubscriptionDictation === true
+            : environment.serverConfig?.environment.capabilities.cloudVoiceTranscription === true,
+        )
+        .map((provider) => ({
+          environment,
+          provider,
+          value: JSON.stringify(["cloud", environment.environmentId, provider]),
+        })),
     }));
   const cloudChoices = cloudGroups.flatMap((group) => group.choices);
   const destinationValue = destination.device
@@ -1547,9 +1565,11 @@ export function VoiceSettingsPanel() {
           description={
             destination.environmentId && chosenUnsupported
               ? gt`${{ label: chosenEnvironment.label }} can’t transcribe audio locally. Choose another destination.`
-              : destinationValue === UNSET && localDefaultEnvironment
-                ? gt`Your first dictation uses ${{ label: localDefaultEnvironment.label }}, so audio stays on this computer.`
-                : gt`Where your speech is turned into text.`
+              : codexSelected && chosenEnvironment
+                ? gt`Multilingual via ${{ environment: chosenEnvironment.label }}. Detects your language automatically.`
+                : destinationValue === UNSET && localDefaultEnvironment
+                  ? gt`Your first dictation uses ${{ label: localDefaultEnvironment.label }}, so audio stays on this computer.`
+                  : gt`Where your speech is turned into text.`
           }
           control={
             <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
@@ -1597,7 +1617,7 @@ export function VoiceSettingsPanel() {
                         {destination.device
                           ? appleSpeechLabel
                           : destination.cloudProvider
-                            ? CLOUD_SPEECH_LABELS[destination.cloudProvider]
+                            ? cloudLabel(destination.cloudProvider)
                             : destination.environmentId
                               ? (chosenEnvironment?.label ?? gt`Chosen environment (unavailable)`)
                               : destinationValue === UNSET && localDefaultEnvironment
@@ -1661,11 +1681,11 @@ export function VoiceSettingsPanel() {
                         <SelectItem
                           key={value}
                           value={value}
-                          aria-label={`${CLOUD_SPEECH_LABELS[provider]} via ${environment.label}`}
+                          aria-label={`${cloudLabel(provider)} via ${environment.label}`}
                         >
                           <span className="flex items-center gap-2">
                             <CloudSpeechLogo provider={provider} />
-                            {CLOUD_SPEECH_LABELS[provider]}
+                            {cloudLabel(provider)}
                           </span>
                         </SelectItem>
                       ))}
@@ -1681,7 +1701,7 @@ export function VoiceSettingsPanel() {
                   ) : null}
                 </SelectPopup>
               </Select>
-              {destination.cloudProvider && chosenEnvironment && canManageKey && (
+              {destination.cloudProvider && !codexSelected && chosenEnvironment && canManageKey && (
                 <SharedTooltipTrigger
                   render={
                     <Button
@@ -1690,7 +1710,7 @@ export function VoiceSettingsPanel() {
                       variant="ghost"
                       aria-label={manageLabel}
                       onClick={() => {
-                        if (destination.cloudProvider)
+                        if (destination.cloudProvider && destination.cloudProvider !== "codex")
                           setPendingCloud({
                             provider: destination.cloudProvider,
                             environmentId: chosenEnvironment.environmentId,
@@ -1706,7 +1726,14 @@ export function VoiceSettingsPanel() {
             </div>
           }
         />
-        {pendingCloud && cloudEnvironment && (
+        {pendingCloud?.provider === "codex" && cloudEnvironment && (
+          <CodexDictationConfiguration
+            key={pendingCloud.environmentId}
+            environment={cloudEnvironment}
+            close={() => setPendingCloud(null)}
+          />
+        )}
+        {pendingCloud && pendingCloud.provider !== "codex" && cloudEnvironment && (
           <CloudVoiceConfiguration
             key={JSON.stringify(pendingCloud)}
             provider={pendingCloud.provider}
@@ -1746,38 +1773,51 @@ export function VoiceSettingsPanel() {
             control={<Skeleton shape="card" className="h-8 w-40 sm:h-7" />}
           />
         ) : null}
-        {(model || destination.cloudProvider || destination.device) && (
+        {codexSelected ? (
           <SettingsRow
             {...setting("speech-language")}
             title={gt`Language`}
-            description={
-              destination.device
-                ? gt`Automatic uses your Mac’s language. The first use of a language downloads it.`
-                : destination.cloudProvider
-                  ? gt`The provider detects your language automatically.`
-                  : model?.supportsLanguageDetection
-                    ? gt`${{ model: model.model }} detects the language automatically.`
-                    : model
-                      ? gt`${{ model: model.model }} uses one fixed language.`
-                      : gt`This model uses one fixed language.`
-            }
+            description={gt`OpenAI transcribes completed recordings in the language you speak.`}
             control={
-              <SpeechLanguageSelect
-                automaticLabel={
-                  destination.device
-                    ? gt({ context: "automatic language detection" })`Auto`
-                    : undefined
-                }
-                model={
-                  destination.device
-                    ? { languages: appleSpeechLanguages, supportsLanguageDetection: true }
-                    : destination.cloudProvider
-                      ? cloudSpeechLanguages
-                      : model
-                }
-              />
+              <span className="text-sm text-muted-foreground">{gt({
+                context: "automatic language detection",
+              })`Auto`}</span>
             }
           />
+        ) : (
+          (model || destination.cloudProvider || destination.device) && (
+            <SettingsRow
+              {...setting("speech-language")}
+              title={gt`Language`}
+              description={
+                destination.device
+                  ? gt`Automatic uses your Mac’s language. The first use of a language downloads it.`
+                  : destination.cloudProvider
+                    ? gt`The provider detects your language automatically.`
+                    : model?.supportsLanguageDetection
+                      ? gt`${{ model: model.model }} detects the language automatically.`
+                      : model
+                        ? gt`${{ model: model.model }} uses one fixed language.`
+                        : gt`This model uses one fixed language.`
+              }
+              control={
+                <SpeechLanguageSelect
+                  automaticLabel={
+                    destination.device
+                      ? gt({ context: "automatic language detection" })`Auto`
+                      : undefined
+                  }
+                  model={
+                    destination.device
+                      ? { languages: appleSpeechLanguages, supportsLanguageDetection: true }
+                      : destination.cloudProvider
+                        ? cloudSpeechLanguages
+                        : model
+                  }
+                />
+              }
+            />
+          )
         )}
         <SettingsRow
           {...setting("speech-dictionary")}
@@ -1895,14 +1935,16 @@ export function VoiceSettingsPanel() {
               description={
                 destination.device
                   ? gt`Apple Speech handles silence itself.`
-                  : destination.cloudProvider === "openai"
+                  : destination.cloudProvider === "openai" || codexSelected
                     ? gt`OpenAI handles silence itself.`
                     : gt`Skip silence and background noise before transcribing.`
               }
               control={
                 <Switch
                   aria-label={gt`Silence filtering`}
-                  disabled={destination.device || destination.cloudProvider === "openai"}
+                  disabled={
+                    destination.device || destination.cloudProvider === "openai" || codexSelected
+                  }
                   checked={settings.speechSilenceFiltering}
                   onCheckedChange={(checked) =>
                     void updateClientSettings({ speechSilenceFiltering: checked })

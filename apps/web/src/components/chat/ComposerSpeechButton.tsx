@@ -77,6 +77,7 @@ export function StopGlyph() {
 }
 
 type SpeechControlsProps = {
+  setupRequired?: boolean;
   state: VoiceInputState;
   shortcutLabel?: string | null | undefined;
   disabled?: boolean | undefined;
@@ -113,7 +114,9 @@ function ComposerSpeechButton(props: SpeechControlsProps) {
   const label = idle
     ? retries
       ? gt`Retry transcription`
-      : gt`Start voice input`
+      : props.setupRequired
+        ? gt`Set up dictation`
+        : gt`Start voice input`
     : recording
       ? gt`Stop voice input`
       : (resolveSpeechPresentation(

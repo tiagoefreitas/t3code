@@ -5,7 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as Migrator from "effect/sql/Migrator";
 
-import { BUILD_MIGRATION_HEAD } from "./Migrations.ts";
+import { startupMigrationHead } from "./Migrations.ts";
 
 // Creating a new database can discard committed pages in a previous database's WAL.
 export function missingDatabaseError(databasePath: string) {
@@ -73,5 +73,5 @@ export function databaseMigrationHead(databasePath: string): number | undefined 
   const recorded = recordedMigrations(databasePath);
   return recorded === null || "message" in recorded
     ? undefined
-    : Math.max(BUILD_MIGRATION_HEAD, ...recorded.map(({ id }) => id));
+    : startupMigrationHead(Math.max(0, ...recorded.map(({ id }) => id)));
 }

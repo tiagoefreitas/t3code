@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import ExpoModulesCore
 import Photos
 import Security
@@ -8,6 +9,7 @@ import WidgetKit
 
 @ExpoModule("T3NativeControls")
 public final class T3NativeControlsModule: Module {
+  private let voiceChannels = T3VoiceChannels()
   private let presentationSources = T3PresentationSources()
   private var videoPresentation: T3NativeVideoPresentation?
   private var filePresentation: T3NativeFilePresentation?
@@ -57,6 +59,25 @@ public final class T3NativeControlsModule: Module {
 
     View(T3ScrollEdgeBleedView.self) {
       ViewName("ScrollEdgeBleed")
+    }
+
+    // The local build pins one Mac and its public signing key. Never open a helper on a
+    // newly paired or remote environment based only on its name or capabilities.
+    Function("macVoiceEnvironment") { () -> String? in
+      guard self.voiceChannels.identity != nil else { return nil }
+      return Bundle.main.object(forInfoDictionaryKey: "T3VoiceHelperEnvironment") as? String
+    }
+    Function("beginMacVoice") { (challenge: String, key: String, proof: String) -> String? in
+      self.voiceChannels.begin(challenge, key, proof)
+    }
+    Function("sealMacVoice") { (challenge: String, data: Data) -> String? in
+      self.voiceChannels.seal(challenge, data)
+    }
+    Function("openMacVoice") { (challenge: String, packet: String) -> String? in
+      self.voiceChannels.open(challenge, packet)
+    }
+    Function("endMacVoice") { (challenge: String) in
+      self.voiceChannels.end(challenge)
     }
 
     AsyncFunction("generateDpopKey") { T3DpopKeys.generate() }
@@ -250,6 +271,39 @@ public final class T3NativeControlsModule: Module {
     return arguments[flagIndex + 1]
   }
 
+  // For a signed local install, CoreDevice passes a single-use pairing link in memory.
+  @JS
+  func takeLocalVoicePairing() -> [String: String]? {
+    let environment = ProcessInfo.processInfo.environment
+    defer {
+      unsetenv("CODEVOICE_PAIR_URL")
+      unsetenv("CODEVOICE_ENVIRONMENT_ID")
+    }
+    guard
+      let raw = environment["CODEVOICE_PAIR_URL"],
+      let url = URLComponents(string: raw),
+      (url.scheme == "https" || url.scheme == "http"),
+      let host = url.host,
+      !host.isEmpty,
+      url.percentEncodedPath == "/pair",
+      url.user == nil, url.password == nil, url.query == nil,
+      let fragment = url.fragment,
+      fragment.hasPrefix("token="), fragment.count > 6, !fragment.contains("&"),
+      let target = environment["CODEVOICE_ENVIRONMENT_ID"],
+      UUID(uuidString: target) != nil
+    else { return nil }
+    return ["pairingUrl": raw, "environmentId": target]
+  }
+
+  // Only a local developer launch can supply a preferences patch. Never accept
+  // preferences from a URL, a QR code or a connected server.
+  @JS
+  func takeLocalVoicePreferences() -> String? {
+    defer { unsetenv("CODEVOICE_PREFERENCES") }
+    guard let value = getenv("CODEVOICE_PREFERENCES"), strlen(value) <= 65536 else { return nil }
+    return String(validatingUTF8: value)
+  }
+
   @JS
   func getShowcasePairingUrl() -> String? {
     launchArgument("--showcasePairingUrl")
@@ -401,5 +455,81 @@ public final class T3NativeControlsModule: Module {
       presenter: presenter,
       promise: promise
     )
+  }
+}
+
+
+// The terminal may retain scrollback. Only public handshake data and authenticated
+// ciphertext cross it. Live audio uses the existing direct WebRTC connection.
+private final class T3VoiceChannels {
+  private struct Channel {
+    let key: SymmetricKey
+    var sent: UInt64 = 0
+    var received: UInt64 = 0
+  }
+
+  private let lock = NSLock()
+  private var channels: [String: Channel] = [:]
+  let identity: Curve25519.Signing.PublicKey?
+
+  init(publicKey: String? = Bundle.main.object(forInfoDictionaryKey: "T3VoiceHelperIdentity") as? String) {
+    identity = publicKey.flatMap { Data(base64Encoded: $0) }.flatMap {
+      try? Curve25519.Signing.PublicKey(rawRepresentation: $0)
+    }
+  }
+
+  func begin(_ challenge: String, _ key: String, _ proof: String) -> String? {
+    guard
+      let identity, UUID(uuidString: challenge) != nil,
+      let peer = Data(base64Encoded: key), peer.count == 32,
+      let signature = Data(base64Encoded: proof), signature.count == 64,
+      identity.isValidSignature(signature, for: Data(("T3Voice/1/" + challenge + "/").utf8) + peer),
+      let remote = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peer)
+    else { return nil }
+    let local = Curve25519.KeyAgreement.PrivateKey()
+    guard let shared = try? local.sharedSecretFromKeyAgreement(with: remote) else { return nil }
+    let symmetric = shared.hkdfDerivedSymmetricKey(
+      using: SHA256.self, salt: Data(challenge.utf8), sharedInfo: Data("T3 Code Voice v1".utf8),
+      outputByteCount: 32)
+    lock.lock()
+    defer { lock.unlock() }
+    guard channels.count < 4, channels[challenge] == nil else { return nil }
+    channels[challenge] = Channel(key: symmetric)
+    return local.publicKey.rawRepresentation.base64EncodedString()
+  }
+
+  func seal(_ challenge: String, _ data: Data) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard var channel = channels[challenge], !data.isEmpty, data.count <= 48_000,
+      let sealed = try? AES.GCM.seal(
+        data, using: channel.key, authenticating: Data("phone/\(channel.sent)".utf8)
+      ).combined
+    else { return nil }
+    channel.sent += 1
+    channels[challenge] = channel
+    return sealed.base64EncodedString()
+  }
+
+  func open(_ challenge: String, _ packet: String) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard var channel = channels[challenge], packet.utf8.count <= 131_072,
+      let data = Data(base64Encoded: packet),
+      let sealed = try? AES.GCM.SealedBox(combined: data),
+      let clear = try? AES.GCM.open(
+        sealed, using: channel.key, authenticating: Data("mac/\(channel.received)".utf8)
+      ),
+      let text = String(data: clear, encoding: .utf8)
+    else { return nil }
+    channel.received += 1
+    channels[challenge] = channel
+    return text
+  }
+
+  func end(_ challenge: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    channels.removeValue(forKey: challenge)
   }
 }

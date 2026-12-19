@@ -1313,20 +1313,206 @@ describe("Working section beta", () => {
     ]);
   });
 
-  it("folds unpinned working threads into a collapsed shelf", () => {
+  it("places working threads first, then input and done threads before pinned and other active threads", () => {
     const layout = build();
     expect(ids(layout)).toEqual([
+      "asks-approval",
       "pinned-working",
       "finished-late",
-      "asks-approval",
       "finished-early",
     ]);
     expect(layout.workingCount).toBe(1);
-    expect(layout.workingShelfHeaderIndex).toBe(4);
+    expect(layout.workingShelfHeaderIndex).toBe(0);
+    expect(layout.workingShelfEndIndex).toBe(0);
+
+    const expanded = build({ workingShelfExpanded: true });
+    expect(ids(expanded)).toEqual([
+      "working",
+      "asks-approval",
+      "pinned-working",
+      "finished-late",
+      "finished-early",
+    ]);
+    expect(expanded.workingShelfHeaderIndex).toBe(0);
+    expect(expanded.workingShelfEndIndex).toBe(1);
+
+    const rows = buildThreadListV2ListItems({
+      items: expanded.items,
+      pendingTasks: [],
+      workingCount: expanded.workingCount,
+      workingShelfExpanded: true,
+      workingShelfHeaderIndex: expanded.workingShelfHeaderIndex,
+      workingShelfEndIndex: expanded.workingShelfEndIndex ?? null,
+    });
+    expect(rows.map((row) => (row.type === "v2-thread" ? row.item.thread.id : row.type))).toEqual([
+      "v2-working-shelf",
+      "working",
+      "asks-approval",
+      "pinned-working",
+      "finished-late",
+      "finished-early",
+    ]);
 
     const off = build({ workingShelfEnabled: false });
     expect(ids(off)).toContain("working");
     expect(off.workingCount).toBe(0);
+  });
+
+  it("puts Working first inside Pinned, then unread results, then quiet pins", () => {
+    const failed = presentThreadShell(
+      environmentId,
+      makeRawThreadShell({
+        id: ThreadId.make("failed"),
+        status: "failed",
+        latestRunId: RunId.make("run-failed"),
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-06-01T00:02:00Z"),
+      }),
+    );
+    const done = {
+      ...finishedAt("done", "2026-06-01T00:03:00Z"),
+      lastVisitedAt: "2026-06-01T00:01:00Z",
+    };
+    const input = makeThread({
+      id: ThreadId.make("needs-input"),
+      title: "Needs input",
+      hasPendingUserInput: true,
+    });
+    const limit = {
+      ...failed,
+      id: ThreadId.make("hit-limit"),
+      lastVisitedAt: NOW,
+      runtime: { ...failed.runtime!, lastErrorClass: "usage_limit" as const },
+    };
+    const pin = (thread: EnvironmentThreadShell, pinOrderKey: string) => ({
+      ...thread,
+      id: ThreadId.make(`pin-${thread.id}`),
+      pinnedAt: NOW,
+      pinOrderKey,
+    });
+    const read = { ...done, id: ThreadId.make("read"), lastVisitedAt: NOW };
+    const pins = [
+      pin(read, "a"),
+      pin(done, "b"),
+      pin({ ...input, runtime: running }, "c"),
+      pin(failed, "d"),
+      pin(limit, "e"),
+      pin({ ...read, id: ThreadId.make("local"), runtime: running }, "f"),
+      pin({ ...read, id: ThreadId.make("remote"), remoteWorking: true }, "g"),
+    ];
+    const layout = build({
+      workingShelfExpanded: true,
+      threads: [
+        ...pins,
+        read,
+        done,
+        limit,
+        failed,
+        input,
+        makeThread({ id: ThreadId.make("working"), title: "Working", runtime: running }),
+      ],
+    });
+    const pinIds = [
+      "pin-local",
+      "pin-remote",
+      "pin-done",
+      "pin-needs-input",
+      "pin-failed",
+      "pin-hit-limit",
+      "pin-read",
+    ];
+    expect(ids(layout)).toEqual([
+      "working",
+      "needs-input",
+      "failed",
+      "hit-limit",
+      "done",
+      ...pinIds,
+      "read",
+    ]);
+    expect(layout.items.filter((item) => item.pinned).map((item) => item.thread.id)).toEqual(
+      pinIds,
+    );
+    expect(
+      getThreadListV2OrderedSection({ threads: pins, section: "pinned", now: NOW }).map(
+        (row) => row.id,
+      ),
+    ).toEqual(pinIds);
+
+    // Reading a result clears its boost without changing the saved pin order.
+    const opened = [
+      pin(read, "a"),
+      pin({ ...done, lastVisitedAt: NOW }, "b"),
+      pin({ ...failed, lastVisitedAt: NOW }, "d"),
+    ];
+    expect(ids(build({ threads: [...opened, { ...failed, lastVisitedAt: NOW }] }))).toEqual([
+      "pin-read",
+      "pin-done",
+      "pin-failed",
+      "failed",
+    ]);
+  });
+
+  it("sorts quiet pinned threads by most recent activity first regardless of pinOrderKey", () => {
+    const oldest = makeThread({
+      id: ThreadId.make("pin-oldest"),
+      title: "Oldest activity",
+      pinnedAt: "2026-06-01T00:00:00.000Z",
+      pinOrderKey: "a",
+      createdAt: "2026-05-01T00:00:00.000Z",
+      updatedAt: "2026-05-02T00:00:00.000Z",
+      latestUserMessageAt: "2026-05-02T00:00:00.000Z",
+      lastVisitedAt: NOW,
+    });
+    const middle = makeThread({
+      id: ThreadId.make("pin-middle"),
+      title: "Middle activity",
+      pinnedAt: "2026-06-01T00:00:00.000Z",
+      pinOrderKey: "b",
+      createdAt: "2026-05-01T00:00:00.000Z",
+      updatedAt: "2026-05-15T00:00:00.000Z",
+      latestUserMessageAt: "2026-05-15T00:00:00.000Z",
+      lastVisitedAt: NOW,
+    });
+    const newest = makeThread({
+      id: ThreadId.make("pin-newest"),
+      title: "Newest activity",
+      pinnedAt: "2026-06-01T00:00:00.000Z",
+      pinOrderKey: "z",
+      createdAt: "2026-05-01T00:00:00.000Z",
+      updatedAt: "2026-05-30T00:00:00.000Z",
+      latestUserMessageAt: "2026-05-30T00:00:00.000Z",
+      lastVisitedAt: NOW,
+    });
+    const workingPin = makeThread({
+      id: ThreadId.make("pin-working"),
+      title: "Working pin",
+      pinnedAt: "2026-06-01T00:00:00.000Z",
+      pinOrderKey: "zz",
+      createdAt: "2026-04-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+      runtime: {
+        status: "running",
+        activeRunId: "r-w",
+        providerInstanceId: "codex" as never,
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-04-01T00:00:00.000Z",
+      } as never,
+    });
+    const layout = buildThreadListV2Items({
+      threads: [oldest, middle, newest, workingPin],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      workingShelfEnabled: true,
+      workingShelfExpanded: true,
+    });
+    expect(layout.items.map((item) => item.thread.id)).toEqual([
+      "pin-working",
+      "pin-newest",
+      "pin-middle",
+      "pin-oldest",
+    ]);
   });
 });
 

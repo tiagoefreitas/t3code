@@ -23,10 +23,36 @@ import kotlinx.coroutines.withContext
 
 class T3NativeControlsModule : Module() {
   private var filePreviewPromise: Promise? = null
+  private val voiceChannels =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      BuildConfig.T3_VOICE_MAC_ID.isNotBlank() && BuildConfig.T3_VOICE_MAC_PUBLIC_KEY.isNotBlank()
+    ) {
+      T3VoiceChannels(BuildConfig.T3_VOICE_MAC_PUBLIC_KEY).takeIf { it.available }
+    } else null
 
   @Suppress("TooGenericExceptionCaught") // Clear the pending promise before rethrowing.
   override fun definition() = ModuleDefinition {
     Name("T3NativeControls")
+
+    Function("macVoiceEnvironment") {
+      voiceChannels?.let { BuildConfig.T3_VOICE_MAC_ID }
+    }
+    Function("beginMacVoice") { challenge: String, key: String, proof: String ->
+      voiceChannels?.begin(challenge, key, proof)
+    }
+    Function("sealMacVoice") { challenge: String, data: ByteArray ->
+      voiceChannels?.seal(challenge, data)
+    }
+    Function("openMacVoice") { challenge: String, packet: String ->
+      voiceChannels?.open(challenge, packet)
+    }
+    Function("endMacVoice") { challenge: String ->
+      voiceChannels?.end(challenge)
+      Unit
+    }
+    OnDestroy {
+      voiceChannels?.close()
+    }
 
     // React Native sets this once, at launch, from the system theme rather than the app's.
     AsyncFunction("setNavigationBarStyle") { light: Boolean ->

@@ -138,6 +138,7 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const speech = yield* SpeechService.SpeechService;
     const cloud = yield* CloudSpeech.CloudSpeech;
+    const codex = yield* CloudSpeech.makeCodexDictation();
     const openRouter = yield* OpenRouterSignIn.OpenRouterSignIn;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const local = yield* LocalSpeechSynthesis.LocalSpeechSynthesis;
@@ -285,9 +286,10 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         "cloudKeys",
         Effect.fn("environment.voice.cloudKeys")(function* (args) {
           yield* guard(args.endpoint.identifier);
-          return yield* cloud.configured.pipe(
+          const keys = yield* cloud.configured.pipe(
             Effect.catch((error) => failEnvironmentInternal("internal_error", error)),
           );
+          return { ...keys, codexSubscription: yield* codex.available };
         }),
       )
       .handle(
@@ -376,19 +378,17 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
           yield* guard(args.endpoint.identifier);
           const decoded = parseAudio(args.payload);
           if (Option.isNone(decoded)) return yield* failEnvironmentInvalidRequest("invalid_audio");
-          const text = yield* cloud
-            .transcribe(
-              args.params.provider,
-              decoded.value.pcm,
-              decoded.value.options,
-              args.query.model,
-            )
-            .pipe(
-              Effect.catchTags({
-                ServerSettingsError: (error) => failEnvironmentInternal("internal_error", error),
-                SpeechInvalidAudioError: () => failEnvironmentInvalidRequest("invalid_audio"),
-              }),
-            );
+          const { pcm, options } = decoded.value;
+          const text = yield* (
+            args.params.provider === "codex"
+              ? codex.transcribe(pcm, options)
+              : cloud.transcribe(args.params.provider, pcm, options, args.query.model)
+          ).pipe(
+            Effect.catchTags({
+              ServerSettingsError: (error) => failEnvironmentInternal("internal_error", error),
+              SpeechInvalidAudioError: () => failEnvironmentInvalidRequest("invalid_audio"),
+            }),
+          );
           return { text };
         }),
       )

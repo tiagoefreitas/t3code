@@ -205,6 +205,7 @@ import {
   getComposerDraftSnapshot,
   mergeComposerDraftContentState,
   migrateLegacyNewTaskDraft,
+  promoteComposerDraft,
   modelOptionMemoryAtom,
   releaseUnusedComposerAttachmentFiles,
   removeComposerDraftsForEnvironment,
@@ -351,6 +352,34 @@ function modelReconciliationHarness(
 }
 
 describe("mobile composer drafts", () => {
+  it("moves an unsent draft and its attachments into a new voice thread exactly once", () => {
+    const content = {
+      text: "Keep these notes unsent",
+      importedShareIds: ["incoming"],
+      attachments: [
+        {
+          type: "file" as const,
+          id: "image",
+          name: "photo.png",
+          mimeType: "image/png",
+          sizeBytes: 42,
+          fileUri: "file:///photo.png",
+        },
+      ],
+    };
+    appAtomRegistry.set(composerDraftsAtom, {
+      draft: {
+        ...content,
+        modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "custom" },
+      },
+      empty: { text: "", attachments: [] },
+    });
+    promoteComposerDraft("draft", "mac:new");
+    promoteComposerDraft("draft", "mac:new");
+    promoteComposerDraft("empty", "mac:empty");
+    expect(appAtomRegistry.get(composerDraftsAtom)).toEqual({ "mac:new": content });
+  });
+
   it.each([false])(
     "restores visible file chips from legacy drafts (archived: %s)",
     async (archived) => {

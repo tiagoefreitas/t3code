@@ -287,3 +287,106 @@ it.each([
     );
   },
 );
+
+it("uses the chosen Mac helper on a stock server and passes its original consent check", async () => {
+  const consent = vi.fn(() => true);
+  const helper = vi.fn(async () => "Amanhã. See you then.");
+  const network = globalThis.fetch;
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    expect(new Request(input, init).url.startsWith("blob:")).toBe(true);
+    return network(input, init);
+  });
+  const platform = createBrowserVoiceInputPlatform({
+    prepared,
+    cloudProvider: "codex",
+    macDictation: helper,
+    hasAudioConsent: consent,
+    getStreamingEnabled: () => true,
+    getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    getMicrophoneId: () => "",
+    onLevel() {},
+    onText() {},
+    onError() {},
+  });
+  const options = { signal: new AbortController().signal };
+  const transcription = await platform.transcriber.prepare(options);
+  expect(transcription.locale).toBe("auto");
+  expect(transcription.streaming).toBeUndefined();
+  const uri = URL.createObjectURL(new Blob([new Float32Array([0.5, -1, 2])]));
+  try {
+    expect(await transcription.transcribe(uri, options)).toBe("Amanhã. See you then.");
+    expect(helper).toHaveBeenCalledExactlyOnceWith(
+      prepared.environmentId,
+      new Uint8Array([0, 64, 0, 128, 255, 127]),
+      options.signal,
+      consent,
+    );
+  } finally {
+    URL.revokeObjectURL(uri);
+  }
+});
+
+it("dictates multilingual text into a draft without reusing a fixed language, translation, model or project hints", async () => {
+  using microphone = capture();
+  const fetch = globalThis.fetch;
+  const uploads: ReturnType<typeof decodeSpeechPcmRequest>[] = [];
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    if (!request.url.startsWith(prepared.httpBaseUrl)) return fetch(input, init);
+    if (request.url === `${prepared.httpBaseUrl}/api/voice/cloud/keys`)
+      return Response.json({ openai: false, xai: false, codexSubscription: true });
+    expect(request.url).toBe(`${prepared.httpBaseUrl}/api/voice/cloud/codex/transcribe`);
+    expect(request.redirect).toBe("error");
+    uploads.push(decodeSpeechPcmRequest(new Uint8Array(await request.arrayBuffer())));
+    return Response.json({ text: "Amanhã. See you then." });
+  });
+  const platform = createBrowserVoiceInputPlatform({
+    prepared,
+    cloudProvider: "codex",
+    cloudModel: "acme/previous",
+    hasAudioConsent: () => true,
+    getStreamingEnabled: () => true,
+    getTranscriptionOptions: () => ({
+      ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+      speechLanguage: "en",
+      speechTranslateToEnglish: true,
+      speechHints: ["Project name"],
+    }),
+    getMicrophoneId: () => "",
+    onLevel() {},
+    onText() {},
+    onError() {},
+  });
+  const commitDraft = vi.fn();
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    retryFailedRecording: true,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({
+      ownerKey: "draft",
+      text: "",
+      selection: { start: 0, end: 0 },
+      revision: 0,
+    }),
+    commitDraft,
+    onStateChange() {},
+  });
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+  await controller.start();
+  microphone.feed(new Float32Array([0.1, 0.3]));
+  expect(uploads).toHaveLength(0);
+  await controller.stop();
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0]?.options).toMatchObject({
+    speechLanguage: "auto",
+    speechTranslateToEnglish: false,
+    speechHints: [],
+  });
+  expect(controller.currentState.phase).toBe("idle");
+  expect(commitDraft).toHaveBeenCalledOnce();
+  expect(commitDraft.mock.calls[0]?.[0]).toBe("Amanhã. See you then.");
+});

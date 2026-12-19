@@ -1,4 +1,5 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { codexDictationReady } from "@t3tools/client-runtime/voice-input";
 import { connectionCatalogDisplayUrl } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -19,7 +20,8 @@ import {
   CLOUD_SPEECH_PROVIDER_NAMES,
   CloudSpeechApiKey,
   CloudSpeechModelId,
-  CloudSpeechProvider,
+  CloudDictationProvider,
+  type CloudSpeechProvider,
   isSecretReference,
   type CloudSpeechModel,
   type EnvironmentId,
@@ -55,6 +57,7 @@ import {
   cancelVoiceModelDownload,
   chooseVoiceDestination,
   cloudVoiceConnectionAtom,
+  codexVoiceConnectionAtom,
   cloudVoiceKeysAtom,
   cloudVoiceModelsAtom,
   type CloudVoiceDestination,
@@ -570,12 +573,18 @@ function CloudVoiceStatus(props: {
   return (
     <GroupedRow
       icon="cloud"
-      title={`${CLOUD_SPEECH_LABELS[props.destination.provider]}${
-        props.destination.provider === "openrouter" ? ` · ${props.destination.model}` : ""
-      }`}
+      title={
+        props.destination.provider === "codex"
+          ? m(msg("Codex subscription"))
+          : `${CLOUD_SPEECH_LABELS[props.destination.provider]}${
+              props.destination.provider === "openrouter" ? ` · ${props.destination.model}` : ""
+            }`
+      }
       subtitle={
         usable
-          ? m(msg`Audio is sent through ${{ environment: props.label }} using its API key.`)
+          ? props.destination.provider === "codex"
+            ? m(msg("OpenAI transcribes completed recordings in the language you speak."))
+            : m(msg`Audio is sent through ${{ environment: props.label }} using its API key.`)
           : m(msg("Not connected"))
       }
     />
@@ -589,7 +598,7 @@ function EnvironmentMethodSections(props: {
   readonly cloudCapable: boolean;
   readonly activeKind: "environment" | "cloud" | null;
   readonly activeCloud: {
-    readonly provider: CloudSpeechProvider;
+    readonly provider: CloudVoiceDestination["provider"];
     readonly model?: CloudSpeechModelId;
   } | null;
   readonly onSelectLocal: () => void;
@@ -598,6 +607,7 @@ function EnvironmentMethodSections(props: {
 }) {
   const m = useMessages();
   const cloudUsable = useAtomValue(cloudVoiceConnectionAtom(props.environmentId)) !== null;
+  const offersCodex = useAtomValue(codexVoiceConnectionAtom(props.environmentId)) !== null;
 
   return (
     <>
@@ -617,13 +627,17 @@ function EnvironmentMethodSections(props: {
             title={m(msg("Cloud provider"))}
             subtitle={
               props.activeCloud
-                ? `${CLOUD_SPEECH_LABELS[props.activeCloud.provider]}${
-                    props.activeCloud.provider === "openrouter" && props.activeCloud.model
-                      ? ` · ${props.activeCloud.model}`
-                      : ""
-                  }`
+                ? props.activeCloud.provider === "codex"
+                  ? m(msg("Codex subscription"))
+                  : `${CLOUD_SPEECH_LABELS[props.activeCloud.provider]}${
+                      props.activeCloud.provider === "openrouter" && props.activeCloud.model
+                        ? ` · ${props.activeCloud.model}`
+                        : ""
+                    }`
                 : cloudUsable
-                  ? m(msg("Use your own API key"))
+                  ? offersCodex
+                    ? [m(msg("Codex subscription")), CLOUD_SPEECH_LABELS.openai, "…"].join(" · ")
+                    : m(msg("Use your own API key"))
                   : m(msg("Not connected"))
             }
             detail={props.activeCloud ? m(msg("Selected")) : undefined}
@@ -1009,6 +1023,7 @@ export function CloudVoiceScreen() {
       : null;
 
   const connection = useAtomValue(cloudVoiceConnectionAtom(environmentId));
+  const providers = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const keysAtom = cloudVoiceKeysAtom(environmentId);
   const keysResult = useAtomValue(keysAtom);
   const reloadKeys = useAtomRefresh(keysAtom);
@@ -1121,13 +1136,56 @@ export function CloudVoiceScreen() {
   }
 
   const saved = keysResult.value;
+  const showCodex =
+    serverConfig?.environment.capabilities.codexSubscriptionDictation === true ||
+    active?.provider === "codex";
   if (editing === null) {
     return (
       <SettingsPage>
         <GroupedSection
-          footer={m(msg`Audio is sent through ${{ environment: envLabel }} using its API key.`)}
+          footer={
+            showCodex
+              ? undefined
+              : m(msg`Audio is sent through ${{ environment: envLabel }} using its API key.`)
+          }
         >
-          {CloudSpeechProvider.literals.map((provider) => {
+          {CloudDictationProvider.literals.map((provider) => {
+            if (provider === "codex") {
+              if (!showCodex) return null;
+              const selected = active?.provider === provider;
+              const ready =
+                serverConfig?.environment.capabilities.codexSubscriptionDictation === true &&
+                saved.codexSubscription === true &&
+                codexDictationReady(providers.get(environmentId));
+              return (
+                <ChoiceRow
+                  key={provider}
+                  title={m(msg("Codex subscription"))}
+                  description={
+                    ready
+                      ? m(
+                          msg`Multilingual via ${{ environment: envLabel }}. Detects your language automatically.`,
+                        )
+                      : m(msg`Sign in with ChatGPT in Codex on ${{ environment: envLabel }}.`)
+                  }
+                  selected={selected}
+                  disabled={!ready || saving}
+                  onPress={() => {
+                    if (selected || !ready || saving) return;
+                    const commit = pendingCloudVoiceChoice(environmentId, provider);
+                    void confirmAlert({
+                      title: m(msg("Use Codex for dictation?")),
+                      message: m(
+                        msg`Finished recordings go through ${{ environment: envLabel }} to OpenAI using its default Codex subscription. No API key is needed. Choose This device to switch back.`,
+                      ),
+                      confirmTitle: m(msg("Use Codex")),
+                    }).then((confirmed) => {
+                      if (confirmed) void commitGrant(commit).then(() => navigation.goBack());
+                    });
+                  }}
+                />
+              );
+            }
             const label = CLOUD_SPEECH_LABELS[provider];
             const routed = provider === "openrouter";
             const key = saved[provider];

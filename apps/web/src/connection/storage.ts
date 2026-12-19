@@ -46,6 +46,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { m } from "../i18n/messages";
+import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 
@@ -791,9 +792,25 @@ export const layer = Layer.effectContext(
     });
     const threadWriteOrder = makeThreadCacheWriteOrder();
 
+    // Keep the paired Mac registration for launches where the other desktop
+    // owns the database. A native primary otherwise permanently removes its
+    // shadowed remote registration (including the approved device pairing).
+    const voiceMac = import.meta.env.VITE_T3_VOICE_MAC_ID;
+    const localVoiceHost =
+      voiceMac && window.desktopBridge && !isLocalEnvironmentDisabled()
+        ? yield* Effect.promise(
+            () =>
+              window.desktopBridge?.getHostEnvironmentId?.().catch(() => null) ??
+              Promise.resolve(null),
+          )
+        : null;
     const targetStore = Persistence.ConnectionTargetStore.of({
       list: catalog.read.pipe(
-        Effect.map((document) => document.targets),
+        Effect.map((document) =>
+          localVoiceHost && localVoiceHost === voiceMac
+            ? document.targets.filter((target) => target.environmentId !== localVoiceHost)
+            : document.targets,
+        ),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),
       ),
       listDisabled: catalog.read.pipe(

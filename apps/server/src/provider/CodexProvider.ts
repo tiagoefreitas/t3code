@@ -136,6 +136,23 @@ export const codexRoutesSpendNativeQuota = (
 ): boolean =>
   account.requiresOpenaiAuth && account.account?.type !== "apiKey" && routesToNativeOpenai(config);
 
+/** Live voice in this build is restricted to the default ChatGPT subscription route. */
+export function codexAllowsSubscriptionVoice(
+  account: CodexSchema.V2GetAccountResponse,
+  config: unknown,
+): boolean {
+  const decoded = decodeCodexRoutingConfig(config);
+  if (Option.isNone(decoded)) return false;
+  const route = decoded.value;
+  return (
+    account.requiresOpenaiAuth &&
+    account.account?.type === "chatgpt" &&
+    (route.model_provider ?? "openai") === "openai" &&
+    !route.openai_base_url &&
+    !route.model_providers?.openai
+  );
+}
+
 const CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER = "2 seconds" as const;
 const CODEX_CATALOG_REFRESH_TIMEOUT_MS = 3_000;
 const CODEX_CONFIG_PROBE_TIMEOUT_MS = 3_000;
@@ -158,6 +175,7 @@ export interface CodexAppServerProviderSnapshot {
   readonly account: CodexSchema.V2GetAccountResponse;
   readonly endpoint?: string | undefined;
   readonly nativeUsage?: boolean;
+  readonly supportsSubscriptionVoice?: boolean;
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
@@ -821,6 +839,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     account: accountResponse,
     endpoint: config ? codexCustomEndpoint(config) : undefined,
     nativeUsage,
+    supportsSubscriptionVoice: nativeUsage && codexAllowsSubscriptionVoice(accountResponse, config),
     ...(rateLimits ? { rateLimits } : {}),
     version,
     models,
@@ -1324,7 +1343,10 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
           });
 
   return buildServerProvider({
-    presentation: CODEX_PRESENTATION,
+    presentation: {
+      ...CODEX_PRESENTATION,
+      supportsVoice: snapshot.supportsSubscriptionVoice === true,
+    },
     enabled: codexSettings.enabled,
     checkedAt,
     models: pipe(

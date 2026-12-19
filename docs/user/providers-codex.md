@@ -59,3 +59,34 @@ T3 Code can also run its own Codex runtime on a ChatGPT account connection. Open
 ## OpenAI Chrome extension
 
 Using your signed-in Chrome profile via [OpenAI's Chrome extension](https://learn.chatgpt.com/docs/chrome-extension) requires a browser connection for the Codex thread. For remote environments, forward the remote page's port or use a reachable URL—T3 Code's built-in preview browser uses its own separate session.
+
+## Use Daybreak
+
+Models with cyber access programs show a Cyber Access option in the model
+options. It starts on Standard, or on Daybreak when `config.toml` in your Codex
+home sets `daybreak = true` or the model only runs under Daybreak. Your choice carries
+over to new threads. Custom models do not offer it. If Codex rejects a turn
+because your login lacks the program, switch Cyber Access back to Standard or
+sign in to Codex with an account that has it.
+
+## Voice conversations
+
+In T3 Code Voice, select a project and choose Codex or a Pi model. Press the
+waveform beside the [dictation microphone](./voice-input.md) to start talking.
+You can start with an empty thread. Any unsent text and attachments stay in the
+composer. On Mac you can also press `F8` or use `/voice`. If Codex goes idle,
+the next call reconnects to the same thread.
+
+Allow microphone access when the operating system asks. The strip above the
+composer shows live captions, mute and stop. On iPhone, leaving the conversation
+or putting T3 Code Voice in the background ends the call. Keep the paired Mac
+awake and connected. The command palette also provides voice controls on Mac.
+
+The server checks your ChatGPT sign-in and the default Codex route before each
+call. API keys and provider overrides are unsupported. The account determines
+which voice you hear.
+
+Coding requests go to the thread's selected model. In a Pi thread, the Codex
+subscription provides speech and Pi uses its own model, tools and approvals.
+The request and answer appear in the conversation and the answer is read aloud.
+The app keeps live captions out of the conversation history.

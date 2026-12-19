@@ -63,14 +63,15 @@ describe("buildThreadListV2Items", () => {
     });
 
     expect(layout.items.map((item) => [item.thread.id, item.variant, item.pinned])).toEqual([
-      [pinned!.id, "card", true],
-      [active!.id, "card", false],
       [working!.id, "card", false],
+      [active!.id, "card", false],
+      [pinned!.id, "card", true],
       [settledOpen!.id, "slim", false],
     ]);
     expect(layout).toMatchObject({
       workingCount: 1,
-      workingShelfHeaderIndex: 2,
+      workingShelfHeaderIndex: 0,
+      workingShelfEndIndex: 1,
       snoozedShelfHeaderIndex: null,
       settledCount: 2,
       settledShelfHeaderIndex: 3,
@@ -83,10 +84,10 @@ describe("buildThreadListV2Items", () => {
       settledShelfExpanded: false,
     });
     expect(rows.map((row) => (row.type === "v2-thread" ? row.item.thread.id : row.type))).toEqual([
-      pinned!.id,
-      active!.id,
       "v2-working-shelf",
       working!.id,
+      active!.id,
+      pinned!.id,
       "v2-settled-shelf",
       settledOpen!.id,
     ]);

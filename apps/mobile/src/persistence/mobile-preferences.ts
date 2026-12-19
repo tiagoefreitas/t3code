@@ -182,6 +182,10 @@ export interface Preferences {
   readonly language?: string;
   readonly microphones?: ReadonlyArray<MicrophoneEntry>;
   readonly dictationEnabled?: boolean;
+  /** Separate from dictation: controls whether Live Voice is available in thread composers. */
+  readonly liveVoiceEnabled?: boolean;
+  /** "auto" (any online environment, fallback to Direct), "direct" (this device), or a specific EnvironmentId. */
+  readonly liveVoiceSource?: "auto" | "direct" | EnvironmentId;
   readonly projectGroupingEnabled?: boolean;
   readonly projectGroupingMode?: SidebarProjectGroupingMode;
   readonly toolCallVisibility?: ToolCallVisibility;
@@ -298,6 +302,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     language?: string;
     microphones?: ReadonlyArray<MicrophoneEntry>;
     dictationEnabled?: boolean;
+    liveVoiceEnabled?: boolean;
+    liveVoiceSource?: "auto" | "direct" | EnvironmentId;
     projectGroupingEnabled?: boolean;
     projectGroupingMode?: SidebarProjectGroupingMode;
     toolCallVisibility?: ToolCallVisibility;
@@ -468,6 +474,15 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   if (typeof parsed.dictationEnabled === "boolean") {
     preferences.dictationEnabled = parsed.dictationEnabled;
   }
+  if (typeof parsed.liveVoiceEnabled === "boolean") {
+    preferences.liveVoiceEnabled = parsed.liveVoiceEnabled;
+  }
+  if (typeof parsed.liveVoiceSource === "string" && parsed.liveVoiceSource.length > 0) {
+    preferences.liveVoiceSource =
+      parsed.liveVoiceSource === "auto" || parsed.liveVoiceSource === "direct"
+        ? parsed.liveVoiceSource
+        : EnvironmentId.make(parsed.liveVoiceSource);
+  }
   if (Array.isArray(parsed.microphones)) {
     preferences.microphones = parsed.microphones.flatMap((entry): MicrophoneEntry[] => {
       if (typeof entry !== "object" || entry === null || !isMicrophoneKind(entry.kind)) return [];
@@ -568,6 +583,71 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     preferences.issueSavedViews = parsed.issueSavedViews.filter(isIssueSavedView);
   }
   return preferences;
+}
+
+// A settings transfer must not move device trust, account state, draft routes,
+// microphone identities, previous searches or approval acknowledgements.
+const portablePreferenceKeys = [
+  "readAloud",
+  "navigationTabOrder",
+  "hiddenNavigationTabs",
+  "pullRequestHideTestFiles",
+  "pullRequestHideViewedFiles",
+  "pullRequestActivityVisibility",
+  "pullRequestMergeMethod",
+  "liveActivitiesEnabled",
+  "notificationsOnlyWhenNeeded",
+  "themeId",
+  "lightThemeId",
+  "darkThemeId",
+  "themeMode",
+  "androidNavigationStyle",
+  "baseFontSize",
+  "fontId",
+  "monoFontId",
+  "terminalFontSize",
+  "markdownFontSize",
+  "codeFontSize",
+  "codeWordBreak",
+  "usageLimitsShowUsed",
+  "mathRenderingEnabled",
+  "crashReportsEnabled",
+  "connectionTracesEnabled",
+  "composerEnterBehavior",
+  "followUpBehavior",
+  "reviewDefaultSection",
+  "streamingHapticsEnabled",
+  "resizeImageAttachments",
+  "language",
+  "dictationEnabled",
+  "liveVoiceEnabled",
+  "projectGroupingEnabled",
+  "projectGroupingMode",
+  "toolCallVisibility",
+  "threadSwipes",
+  "threadRowLayout",
+  "workingShelfEnabled",
+  "boringSidebarEnabled",
+  "useLastProjectForNewThreads",
+  "modelFavorites",
+  "pullRequestSavedViews",
+  "issueSavedViews",
+] as const satisfies readonly (keyof Preferences)[];
+
+export function readVoicePreferencesPatch(raw: string): Partial<Preferences> {
+  if (!raw || raw.length > 65536) return {};
+  try {
+    const source: unknown = JSON.parse(raw);
+    if (source === null || typeof source !== "object" || Array.isArray(source)) return {};
+    const selected = Object.fromEntries(
+      portablePreferenceKeys.flatMap((key) =>
+        Object.hasOwn(source, key) ? [[key, Reflect.get(source, key)]] : [],
+      ),
+    );
+    return sanitizePreferences(selected);
+  } catch {
+    return {};
+  }
 }
 
 const make = Effect.fn("MobilePreferencesStore.make")(function* () {

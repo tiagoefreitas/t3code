@@ -2,6 +2,7 @@ import { WS_METHODS } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -352,6 +353,29 @@ export class EnvironmentSupervisor extends Context.Service<
   }
 >()("@t3tools/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
+// A USB forward or a local proxy can still answer with no active device network.
+// Check every destination, including the socket, before ignoring an offline report.
+function targetNetwork(network: NetworkStatus, entry: ConnectionCatalogEntry): NetworkStatus {
+  if (network !== "offline") return network;
+  if (entry.target._tag === "PrimaryConnectionTarget") return "unknown";
+  const local = connectionRoutes(entry).every((route) => {
+    const profile = Option.getOrNull(route.profile);
+    if (
+      route.target._tag !== "BearerConnectionTarget" ||
+      profile?._tag !== "BearerConnectionProfile" ||
+      profile.authorization === "t3-connect" ||
+      connectionRouteKind(route) !== "loopback"
+    )
+      return false;
+    try {
+      return isLocalLoopbackHost(new URL(profile.wsBaseUrl).hostname);
+    } catch {
+      return false;
+    }
+  });
+  return local ? "unknown" : "offline";
+}
+
 export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   entry: ConnectionCatalogEntry,
   options?: EnvironmentSupervisorOptions,
@@ -376,14 +400,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const connectivity = yield* Connectivity.Connectivity;
   const driver = yield* ConnectionDriver.ConnectionDriver;
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
-  // The primary environment served this client or runs beside it on loopback,
-  // so the device reporting offline (often wrongly) never parks it. The report
-  // still probes its live session, like any other network change.
-  const targetNetwork = (network: NetworkStatus): NetworkStatus =>
-    network === "offline" && target._tag === "PrimaryConnectionTarget" ? "unknown" : network;
+  let deviceNetwork = yield* connectivity.status;
   const initialIntent: SupervisorIntent = {
     desired: options?.initiallyDesired ?? false,
-    network: targetNetwork(yield* connectivity.status),
+    network: targetNetwork(deviceNetwork, entry),
   };
   const intent = yield* Ref.make(initialIntent);
   const signals = yield* Queue.unbounded<SupervisorSignal>();
@@ -465,7 +485,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       if (updated === undefined) return false;
       if (Option.isSome(updated)) {
         if (!(yield* isLiveLease(lease))) return true;
-        yield* Ref.set(currentEntry, updated.value);
+        yield* updateEntry(updated.value);
         if (requestUpgrade) {
           yield* requestBetterRouteCheck(lease);
         }
@@ -1021,9 +1041,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
 
   let wokeDuringSetup = false;
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* (ignoreOffline: boolean) {
-    // A primary attempt keeps running through an offline report, so the
+    // Local attempts keep running through an offline report, so the
     // network returning restarts it in case it stalled meanwhile.
-    let deviceOffline = (yield* connectivity.status) === "offline";
+    let deviceOffline = deviceNetwork === "offline";
     for (;;) {
       const next = yield* Queue.take(signals);
       switch (next._tag) {
@@ -1037,7 +1057,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           }
           break;
         case "NetworkChanged":
-          if (target._tag !== "PrimaryConnectionTarget") {
+          if (targetNetwork("offline", yield* Ref.get(currentEntry)) === "offline") {
             if (next.network === "offline" && !ignoreOffline) {
               return false;
             }
@@ -1872,9 +1892,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     (self) => Effect.forkScoped(self),
   );
 
-  const applyNetwork = (network: NetworkStatus) =>
-    Ref.modify(intent, (current) => {
-      const next = targetNetwork(network);
+  const applyNetwork = Effect.fnUntraced(function* (network: NetworkStatus) {
+    deviceNetwork = network;
+    const next = targetNetwork(network, yield* Ref.get(currentEntry));
+    yield* Ref.modify(intent, (current) => {
       return current.network === next
         ? [false, current]
         : ([true, { ...current, network: next }] as const);
@@ -1887,6 +1908,12 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           : Effect.void,
       ),
     );
+  });
+  // An environment can acquire or lose a remote route without a network event.
+  const updateEntry = Effect.fnUntraced(function* (next: ConnectionCatalogEntry) {
+    const previous = yield* Ref.getAndSet(currentEntry, next);
+    if (deviceNetwork === "offline" && previous !== next) yield* applyNetwork(deviceNetwork);
+  });
   // A restarted listener may have missed changes while it was down.
   yield* keepRunning(
     "network-listener",
@@ -1978,8 +2005,6 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     ),
     Effect.withSpan("EnvironmentSupervisor.checkHttpOrigin"),
   );
-
-  const updateEntry = (next: ConnectionCatalogEntry) => Ref.set(currentEntry, next);
 
   return EnvironmentSupervisor.of({
     target,

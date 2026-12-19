@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { RunId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 
 import {
   canForkProjectedAssistantItem,
@@ -290,6 +291,87 @@ describe("thread workflows", () => {
         status === "queued" ? ["Saved message"] : [],
       );
     }
+  });
+
+  it("flags queued runs pinned to a usage-limited provider while clearing runs that follow the thread", () => {
+    const limitAt = DateTime.makeUnsafe("2026-12-18T20:51:35.000Z");
+    const altAt = DateTime.makeUnsafe("2026-12-19T11:35:00.000Z");
+    const futureReset = "2099-01-01T00:00:00.000Z";
+    const state = deriveThreadQueueWorkflowState({
+      thread: {
+        id: "thread",
+        activeProviderThreadId: null,
+        modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+      },
+      runs: [
+        {
+          id: "run-limit",
+          status: "failed",
+          providerInstanceId: "codex",
+          modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+          rootNodeId: "node-limit",
+          ordinal: 1,
+          completedAt: limitAt,
+        },
+        {
+          id: "run-alt",
+          status: "completed",
+          providerInstanceId: "antigravity",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+          rootNodeId: "node-alt",
+          ordinal: 2,
+          completedAt: altAt,
+        },
+        {
+          id: "run-pinned",
+          status: "queued",
+          providerInstanceId: "codex",
+          modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+          userMessageId: "msg-pinned",
+          ordinal: 3,
+          queuePosition: 1,
+        },
+        {
+          id: "run-follows",
+          status: "queued",
+          providerInstanceId: "codex",
+          modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+          userMessageId: "msg-follows",
+          ordinal: 4,
+          queuePosition: 2,
+        },
+      ],
+      messages: [
+        { id: "msg-pinned", text: "Pinned to codex" },
+        { id: "msg-follows", text: "Follows thread", followsThreadSelection: true },
+      ],
+      turnItems: [
+        {
+          id: "err-limit",
+          type: "error",
+          status: "failed",
+          runId: "run-limit",
+          nodeId: "node-limit",
+          ordinal: 1,
+          updatedAt: limitAt,
+          failure: {
+            class: "usage_limit",
+            message: "Usage limit reached",
+            code: "usageLimitExceeded",
+            resetAt: futureReset,
+          },
+        },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(state.queuedRuns).toHaveLength(2);
+    expect(state.queuedRuns[0]!.pinnedProviderInstanceId).toBe("codex");
+    expect(state.queuedRuns[0]!.usageLimitBlocked).toBe(true);
+    expect(state.queuedRuns[1]!.pinnedProviderInstanceId).toBeUndefined();
+    expect(state.queuedRuns[1]!.usageLimitBlocked).toBeUndefined();
   });
 
   it("hides automatic completion delivery from the visible queue", () => {

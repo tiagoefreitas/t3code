@@ -98,6 +98,32 @@ export function resolveThreadListRowStatus(thread: ThreadListRowStatusInput): Th
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+export type ThreadAttentionInput = ThreadListRowStatusInput & {
+  readonly hasActionableProposedPlan?: boolean | undefined;
+  readonly interactionMode?: string | undefined;
+};
+
+export const THREAD_ATTENTION_ORDER = ["input", "failed", "limited", "done"] as const;
+export type ThreadAttentionKind = (typeof THREAD_ATTENTION_ORDER)[number];
+
+/** Opening a failed run clears its badge. A usage limit stays until the runtime recovers. */
+export function threadAttentionKind(
+  thread: ThreadAttentionInput,
+  status = resolveThreadListRowStatus(thread),
+): ThreadAttentionKind | null {
+  if (status === "approval" || status === "input" || status === "request") return "input";
+  if (thread.interactionMode === "plan" && thread.hasActionableProposedPlan === true)
+    return "input";
+  if (status === "failed" || status === "limited") return status;
+  if (status === "ready" && hasUnseenCompletion(thread)) return "done";
+  return null;
+}
+
+export function isThreadDoneOrInput(thread: ThreadAttentionInput): boolean {
+  const kind = threadAttentionKind(thread);
+  return kind === "input" || kind === "done";
+}
+
 /** Whether a row steps back visually: it is busy, or it is read and has nothing new. */
 export function shouldRecedeThreadListRow(input: {
   readonly status: ThreadListStatus;

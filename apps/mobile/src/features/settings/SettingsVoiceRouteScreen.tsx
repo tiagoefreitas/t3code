@@ -1,3 +1,18 @@
+import {
+  liveVoiceEnabledAtom,
+  liveVoiceSourceAtom,
+  pinnedVoiceEnvironment,
+} from "../voice-mode/macVoiceAvailability";
+import {
+  completeDirectCodexLogin,
+  directCodexDictationAtom,
+  directCodexTokensAtom,
+  signOutDirectCodex,
+  startDirectCodexLogin,
+} from "../voice-mode/directCodexAuth";
+import type { DirectCodexDeviceAuth } from "@t3tools/client-runtime/voice-mode";
+import * as Clipboard from "expo-clipboard";
+import * as WebBrowser from "expo-web-browser";
 import { ReadAloudSection } from "./ReadAloudSection";
 import { msg, useGT, useMessages, type Msg } from "gt-react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -5,7 +20,7 @@ import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { getRecordingPermissionsAsync, requestRecordingPermissionsAsync } from "expo-audio";
 import { useNavigation } from "@react-navigation/native";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Linking, Platform, useWindowDimensions, View } from "react-native";
 import Reanimated, { ReduceMotion, useAnimatedStyle, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -29,8 +44,10 @@ import { ListRow } from "../../components/ui/ListRow";
 import * as Dialog from "../../components/ui/Dialog";
 import { useEnvironments, type EnvironmentPresentation } from "../../state/environments";
 import {
+  chooseDirectCodexDictation,
   chooseVoiceDestination,
   cloudVoiceConnectionAtom,
+  codexVoiceConnectionAtom,
   voiceConnectionAtom,
   voiceGrantAtom,
   hasEnvironmentVoiceCapture,
@@ -153,7 +170,8 @@ function EnvironmentChoice({
   const gt = useGT();
   const local = useAtomValue(voiceConnectionAtom(environment.environmentId)) !== null;
   const cloud = useAtomValue(cloudVoiceConnectionAtom(environment.environmentId)) !== null;
-  const usable = local || cloud;
+  const codex = useAtomValue(codexVoiceConnectionAtom(environment.environmentId)) !== null;
+  const usable = local || cloud || codex;
   return (
     <ListChoiceRow
       label={environment.label}
@@ -193,7 +211,9 @@ function EnvironmentMethodSections({
   const [cloudOpen, setCloudOpen] = useState(false);
   const id = environment.environmentId;
   const destination = grant?.destination.environmentId === id ? grant.destination : null;
+  const codex = useAtomValue(codexVoiceConnectionAtom(id));
   const cloudCapable =
+    codex !== null ||
     environment.serverConfig?.environment.capabilities.cloudVoiceTranscription === true ||
     destination?.kind === "cloud";
   return (
@@ -212,9 +232,15 @@ function EnvironmentMethodSections({
           <CloudVoiceChoice
             environment={environment}
             active={destination?.kind === "cloud" ? destination : null}
-            open={cloudOpen}
-            onOpenChange={setCloudOpen}
+            onOpen={() => setCloudOpen(true)}
           />
+          {cloudOpen && (
+            <CloudVoiceSheet
+              environment={environment}
+              active={destination?.kind === "cloud" ? destination : null}
+              onClose={() => setCloudOpen(false)}
+            />
+          )}
         </SettingsSection>
       ) : null}
     </>
@@ -232,6 +258,132 @@ function useGrantEnvironment() {
   return { grant, environments, isReady, grantEnvironment };
 }
 
+function maskAccountId(accountId: string): string {
+  return accountId.length > 8 ? `…${accountId.slice(-6)}` : accountId;
+}
+
+function DirectCodexAccountSection({ onSignedIn }: { onSignedIn?: () => void }) {
+  const gt = useGT();
+  const tokens = useAtomValue(directCodexTokensAtom);
+  const [deviceAuth, setDeviceAuth] = useState<DirectCodexDeviceAuth | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Aborts any in-flight Codex device-auth poll when this screen unmounts.
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
+  const cancelSignIn = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setDeviceAuth(null);
+    setBusy(false);
+  };
+
+  const openVerification = async (auth: DirectCodexDeviceAuth) => {
+    try {
+      await Clipboard.setStringAsync(auth.userCode);
+    } catch {}
+    try {
+      await WebBrowser.openBrowserAsync(auth.verificationUri);
+    } catch {
+      void Linking.openURL(auth.verificationUri);
+    }
+  };
+
+  const beginSignIn = async () => {
+    if (busy) return;
+    setError(null);
+    setBusy(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const auth = await startDirectCodexLogin(controller.signal);
+      if (controller.signal.aborted) return;
+      setDeviceAuth(auth);
+      void openVerification(auth);
+      await completeDirectCodexLogin(auth, controller.signal);
+      if (controller.signal.aborted) return;
+      setDeviceAuth(null);
+      setBusy(false);
+      abortRef.current = null;
+      onSignedIn?.();
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      setDeviceAuth(null);
+      setBusy(false);
+      abortRef.current = null;
+      setError(cause instanceof Error ? cause.message : gt`Could not complete Codex sign-in.`);
+    }
+  };
+
+  return (
+    <SettingsSection
+      title={gt`Codex account (this device)`}
+      footer={
+        error ??
+        (tokens
+          ? gt`Used directly from this device for Codex dictation and Live Voice when Direct is chosen or paired environments are offline.`
+          : gt`Sign in once with ChatGPT on this device to use Codex dictation and Live Voice directly, without needing a Mac or online server helper.`)
+      }
+    >
+      {tokens ? (
+        <>
+          <VoiceStatusRow
+            label={gt`ChatGPT / Codex`}
+            description={gt`Signed in · Account ${{ id: maskAccountId(tokens.accountId) }}`}
+          />
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow
+              tone="danger"
+              label={gt`Sign out of Codex on this device`}
+              onPress={() =>
+                Dialog.confirm({
+                  title: gt`Sign out of Codex on this device?`,
+                  message: gt`Direct Codex dictation and direct Live Voice will stop until you sign in again.`,
+                  confirmText: gt`Sign out`,
+                  destructive: true,
+                  onConfirm: () => void signOutDirectCodex(),
+                })
+              }
+            />
+          </View>
+        </>
+      ) : deviceAuth ? (
+        <>
+          <VoiceStatusRow
+            label={gt`Enter code: ${{ code: deviceAuth.userCode }}`}
+            description={gt`Copied to clipboard. Waiting for sign-in approval in your browser…`}
+          />
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow
+              icon="safari"
+              label={gt`Copy code & open OpenAI sign-in`}
+              onPress={() => void openVerification(deviceAuth)}
+            />
+          </View>
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow tone="danger" label={gt`Cancel sign-in`} onPress={cancelSignIn} />
+          </View>
+        </>
+      ) : (
+        <SettingsActionRow
+          icon="person.crop.circle"
+          label={busy ? gt`Starting ChatGPT sign-in…` : gt`Sign in with ChatGPT`}
+          loading={busy}
+          disabled={busy}
+          onPress={() => void beginSignIn()}
+        />
+      )}
+    </SettingsSection>
+  );
+}
+
 export function SettingsVoiceRouteScreen() {
   const gt = useGT();
   const m = useMessages();
@@ -240,18 +392,42 @@ export function SettingsVoiceRouteScreen() {
   const preferences = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const { grant, environments, isReady, grantEnvironment } = useGrantEnvironment();
+  const directCodexTokens = useAtomValue(directCodexTokensAtom);
+  const directCodexDictation = useAtomValue(directCodexDictationAtom);
+  const liveVoiceEnabled = useAtomValue(liveVoiceEnabledAtom);
+  const liveVoiceSource = useAtomValue(liveVoiceSourceAtom);
+  // Opening the provider picker never grants consent to send audio. Offer an online
+  // paired environment when no direct-device dictation mode is selected.
+  const providerEnvironment = directCodexDictation
+    ? undefined
+    : (grantEnvironment ??
+      (!grant || (isReady && !grantEnvironment)
+        ? (environments.find(
+            (environment) => environment.environmentId === pinnedVoiceEnvironment,
+          ) ??
+          environments.find((environment) => environment.connection.phase === "connected") ??
+          (environments.length === 1 ? environments[0] : undefined))
+        : undefined));
   // An environment whose cloud sheet is open; it may not hold the grant yet.
   const [cloudSheet, setCloudSheet] = useState<EnvironmentId | null>(null);
-  // A sheet whose environment lost cloud transcription is gone, so its pending choice is too.
+  // The provider sheet belongs to this exact paired environment.
   const sheetEnvironment = environments.find(
     (environment) =>
-      environment.environmentId === cloudSheet &&
-      environment.serverConfig?.environment.capabilities.cloudVoiceTranscription === true,
+      environment.environmentId === cloudSheet && environment.connection.phase === "connected",
   );
   const insets = useSafeAreaInsets();
   const { permission, request: requestPermission } = useMicrophonePermission();
-  const destination = grant?.destination;
-  const status = !destination ? (
+  const destination = directCodexDictation ? undefined : grant?.destination;
+  const dictationStatus = directCodexDictation ? (
+    <VoiceStatusRow
+      label={gt`Codex subscription (Direct)`}
+      description={
+        directCodexTokens
+          ? gt`Audio is sent directly from this device to OpenAI using your ChatGPT subscription.`
+          : gt`Sign in with ChatGPT below to enable direct Codex dictation.`
+      }
+    />
+  ) : !destination ? (
     <VoiceStatusRow
       label={gt`On-device transcription`}
       description={
@@ -272,6 +448,8 @@ export function SettingsVoiceRouteScreen() {
     />
   );
 
+  const prefsReady = AsyncResult.isSuccess(preferences) && !preferences.waiting;
+
   return (
     <SettingsScreen title={gt`Voice`}>
       <ScrollView
@@ -281,13 +459,14 @@ export function SettingsVoiceRouteScreen() {
         contentContainerClassName="gap-3 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        <SettingsSection>
+        {/* ── Dictation (Voice-to-Text) ── */}
+        <SettingsSection title={gt`Dictation`}>
           <SettingsSwitchRow
             label={gt`Enable dictation`}
             value={
               !AsyncResult.isSuccess(preferences) || preferences.value.dictationEnabled !== false
             }
-            disabled={!AsyncResult.isSuccess(preferences) || preferences.waiting}
+            disabled={!prefsReady}
             onValueChange={(dictationEnabled) => void savePreferences({ dictationEnabled })}
           />
         </SettingsSection>
@@ -295,43 +474,142 @@ export function SettingsVoiceRouteScreen() {
           <ListChoiceRow
             label={gt`This device`}
             description={gt`Audio stays on this device and is transcribed here.`}
-            selected={!grant && !sheetEnvironment}
+            selected={!directCodexDictation && !grant}
             onPress={() => {
               setCloudSheet(null);
               saveDestination(null);
             }}
           />
+          {hasEnvironmentVoiceCapture ? (
+            <ListChoiceRow
+              label={gt`Codex subscription (Direct)`}
+              description={
+                directCodexTokens
+                  ? gt`Transcribes directly from this device via OpenAI. Works even when environments are offline.`
+                  : gt`Sign in with ChatGPT below to transcribe directly from this device.`
+              }
+              separated
+              selected={directCodexDictation}
+              disabled={!directCodexTokens}
+              onPress={() => {
+                if (directCodexDictation) return;
+                setCloudSheet(null);
+                try {
+                  chooseDirectCodexDictation();
+                } catch {
+                  Dialog.alert(
+                    gt`Could not save transcription choice`,
+                    gt`Check device storage and try again.`,
+                  );
+                }
+              }}
+            />
+          ) : null}
           {hasEnvironmentVoiceCapture &&
             environments.map((environment) => (
               <EnvironmentChoice
                 key={environment.environmentId}
                 environment={environment}
                 selected={
-                  sheetEnvironment
-                    ? sheetEnvironment.environmentId === environment.environmentId
-                    : grant?.destination.environmentId === environment.environmentId
+                  !directCodexDictation &&
+                  grant?.destination.environmentId === environment.environmentId
                 }
                 onCloudOnly={() => setCloudSheet(environment.environmentId)}
               />
             ))}
-          {isReady && grant && !grantEnvironment ? (
+          {!directCodexDictation && isReady && grant && !grantEnvironment ? (
             <ListChoiceRow
               label={gt`Previously selected environment`}
-              description={gt`No longer paired`}
+              description={gt`No longer paired · Tap to reset to This device`}
               separated
               selected
-              disabled
-              onPress={() => {}}
+              onPress={() => {
+                setCloudSheet(null);
+                saveDestination(null);
+              }}
             />
           ) : null}
         </SettingsSection>
-        {status ? (
+        {hasEnvironmentVoiceCapture && providerEnvironment && (
+          <SettingsSection>
+            <CloudVoiceChoice
+              environment={providerEnvironment}
+              active={destination?.kind === "cloud" ? destination : null}
+              onOpen={() => setCloudSheet(providerEnvironment.environmentId)}
+            />
+          </SettingsSection>
+        )}
+        {dictationStatus ? (
           <SettingsSection
-            footer={!grant && transcriber === null ? m(UNAVAILABLE_EXPLANATION) : undefined}
+            footer={
+              !directCodexDictation && !grant && transcriber === null
+                ? m(UNAVAILABLE_EXPLANATION)
+                : undefined
+            }
           >
-            {status}
+            {dictationStatus}
           </SettingsSection>
         ) : null}
+
+        {/* ── Live Voice (Real-time Conversation) — independent from Dictation ── */}
+        <SettingsSection title={gt`Live Voice`}>
+          <SettingsSwitchRow
+            label={gt`Enable Live Voice`}
+            value={liveVoiceEnabled}
+            disabled={!prefsReady}
+            onValueChange={(next) => void savePreferences({ liveVoiceEnabled: next })}
+          />
+        </SettingsSection>
+        {liveVoiceEnabled ? (
+          <SettingsSection
+            title={gt`Live Voice source`}
+            footer={gt`Live Voice settings are independent from Dictation. Works with threads on any connected environment (Codex, Antigravity, Pi, or Claude).`}
+          >
+            <ListChoiceRow
+              label={gt`Automatic`}
+              description={
+                directCodexTokens
+                  ? gt`Uses any online environment, and falls back to Direct on this device when offline.`
+                  : gt`Uses any online environment that supports Live Voice.`
+              }
+              selected={liveVoiceSource === "auto"}
+              disabled={!prefsReady}
+              onPress={() => void savePreferences({ liveVoiceSource: "auto" })}
+            />
+            <ListChoiceRow
+              label={gt`Direct (this device)`}
+              description={
+                directCodexTokens
+                  ? gt`Connects directly to Codex Live Voice from this device without a Mac or server helper.`
+                  : gt`Sign in with ChatGPT below to use Direct Live Voice on this device.`
+              }
+              separated
+              selected={liveVoiceSource === "direct"}
+              disabled={!prefsReady || !directCodexTokens}
+              onPress={() => void savePreferences({ liveVoiceSource: "direct" })}
+            />
+            {environments.map((environment) => (
+              <ListChoiceRow
+                key={`live:${environment.environmentId}`}
+                label={environment.label}
+                description={
+                  environment.connection.phase === "connected"
+                    ? gt`Connected · Uses this environment for Live Voice.`
+                    : directCodexTokens
+                      ? gt`Offline · Falls back to Direct on this device.`
+                      : gt`Not connected`
+                }
+                separated
+                selected={liveVoiceSource === environment.environmentId}
+                disabled={!prefsReady}
+                onPress={() => void savePreferences({ liveVoiceSource: environment.environmentId })}
+              />
+            ))}
+          </SettingsSection>
+        ) : null}
+
+        <DirectCodexAccountSection />
+
         {sheetEnvironment ? (
           <CloudVoiceSheet
             environment={sheetEnvironment}
