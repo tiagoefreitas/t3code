@@ -246,36 +246,62 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
   usageLimits: provider.usageLimits,
 });
 
-// Rolling Antigravity quota reset timestamps are per-account and second-precise.
-const ANTIGRAVITY_RESET_TOLERANCE_MS = 2_000;
+// Rolling Antigravity quota reset timestamps are per-account; allow minor clock/probe jitter.
+const ANTIGRAVITY_RESET_TOLERANCE_MS = 10_000;
 
-function antigravityResetTimes(
-  limits: ServerProviderUsageLimits | undefined,
-): ReadonlyMap<string, number> | null {
-  if (!limits || limits.windows.length === 0) return null;
-  const resets = new Map<string, number>();
-  for (const window of limits.windows) {
-    if (!window.resetsAt) continue;
-    const ms = Date.parse(window.resetsAt);
-    if (Number.isFinite(ms) && ms > 0) {
-      resets.set(window.id, ms);
-    }
-  }
-  return resets.size > 0 ? resets : null;
+interface AntigravityResetSnapshot {
+  readonly checkedAtMs: number;
+  readonly resets: ReadonlyMap<string, number>;
 }
 
-function sameAntigravityResets(
-  left: ReadonlyMap<string, number>,
-  right: ReadonlyMap<string, number>,
-): boolean {
+function antigravityResetSnapshot(
+  limits: ServerProviderUsageLimits | undefined,
+): AntigravityResetSnapshot {
+  const checkedAtMs =
+    limits?.checkedAt !== undefined && Number.isFinite(Date.parse(limits.checkedAt))
+      ? Date.parse(limits.checkedAt)
+      : 0;
+  const resets = new Map<string, number>();
+  if (limits && limits.windows.length > 0) {
+    for (const window of limits.windows) {
+      if (!window.resetsAt) continue;
+      const ms = Date.parse(window.resetsAt);
+      if (Number.isFinite(ms) && ms > 0) {
+        resets.set(window.id, ms);
+      }
+    }
+  }
+  return { checkedAtMs, resets };
+}
+
+/**
+ * Compares two Antigravity quota snapshots only on windows that are still active
+ * at the newer snapshot's `checkedAt` so stale/expired cached windows never cause
+ * a temporary split before both environments finish refreshing.
+ */
+function compareAntigravityResets(
+  left: AntigravityResetSnapshot,
+  right: AntigravityResetSnapshot,
+): "match" | "conflict" | "inconclusive" {
+  if (left.resets.size === 0 || right.resets.size === 0) return "inconclusive";
+  const referenceMs = Math.max(left.checkedAtMs, right.checkedAtMs);
   let overlap = 0;
-  for (const [id, ms] of left) {
-    const other = right.get(id);
-    if (other === undefined) continue;
-    if (Math.abs(ms - other) > ANTIGRAVITY_RESET_TOLERANCE_MS) return false;
+  for (const [id, leftMs] of left.resets) {
+    const rightMs = right.resets.get(id);
+    if (rightMs === undefined) continue;
+    // Ignore windows that had already expired by the time the fresher snapshot was taken.
+    if (referenceMs > 0 && (leftMs <= referenceMs || rightMs <= referenceMs)) continue;
+    if (Math.abs(leftMs - rightMs) > ANTIGRAVITY_RESET_TOLERANCE_MS) return "conflict";
     overlap += 1;
   }
-  return overlap > 0;
+  return overlap > 0 ? "match" : "inconclusive";
+}
+
+function antigravityResetSignature(snapshot: AntigravityResetSnapshot): string {
+  return [...snapshot.resets.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, ms]) => `${id}=${Math.round(ms / 1_000)}`)
+    .join(",");
 }
 
 // Include every enabled login, even unreadable workspaces.
@@ -297,29 +323,31 @@ function accountKeyResolver(reports: Iterable<AccountReport>) {
     return known.size === 1 ? `${key}:${[...known][0]}` : null;
   };
 
-  // Older macOS Antigravity servers using Keychain omit `auth.email`. Match those
-  // reports against the uniquely matching Antigravity account by active reset timestamps.
+  // Older macOS Antigravity servers using Keychain omit `auth.email`. Merge those
+  // reports immediately against the uniquely matching Antigravity account — without
+  // waiting for both servers to finish a live quota refresh — while still keeping
+  // accounts separate whenever active future reset timestamps conflict.
   const identifiedAntigravity: Array<{
     readonly key: string;
-    readonly resets: ReadonlyMap<string, number>;
+    readonly snapshot: AntigravityResetSnapshot;
   }> = [];
+  const identifiedAntigravityKeys = new Set<string>();
   const unidentifiedAntigravity: Array<{
-    readonly resets: ReadonlyMap<string, number>;
+    readonly snapshot: AntigravityResetSnapshot;
     readonly signature: string;
   }> = [];
   for (const report of reportList) {
     if (report.driver !== "antigravity") continue;
-    const resets = antigravityResetTimes(report.usageLimits);
-    if (!resets) continue;
+    const snapshot = antigravityResetSnapshot(report.usageLimits);
     const explicit = resolveExplicit(report);
     if (explicit) {
-      identifiedAntigravity.push({ key: explicit, resets });
+      identifiedAntigravity.push({ key: explicit, snapshot });
+      identifiedAntigravityKeys.add(explicit);
     } else {
-      const signature = [...resets.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([id, ms]) => `${id}=${Math.round(ms / 1_000)}`)
-        .join(",");
-      unidentifiedAntigravity.push({ resets, signature });
+      unidentifiedAntigravity.push({
+        snapshot,
+        signature: antigravityResetSignature(snapshot),
+      });
     }
   }
 
@@ -327,28 +355,54 @@ function accountKeyResolver(reports: Iterable<AccountReport>) {
     const explicit = resolveExplicit(report);
     if (explicit) return explicit;
     if (report.driver !== "antigravity") return null;
-    const resets = antigravityResetTimes(report.usageLimits);
-    if (!resets) return null;
+    const snapshot = antigravityResetSnapshot(report.usageLimits);
 
     const matchingKeys = new Set<string>();
+    const conflictingKeys = new Set<string>();
     for (const candidate of identifiedAntigravity) {
-      if (sameAntigravityResets(resets, candidate.resets)) {
+      const comparison = compareAntigravityResets(snapshot, candidate.snapshot);
+      if (comparison === "match") {
         matchingKeys.add(candidate.key);
+      } else if (comparison === "conflict") {
+        conflictingKeys.add(candidate.key);
       }
     }
     if (matchingKeys.size === 1) {
-      return [...matchingKeys][0]!;
+      const matched = [...matchingKeys][0]!;
+      if (!conflictingKeys.has(matched)) return matched;
     }
     if (matchingKeys.size > 1) {
       return null;
     }
+    // Instant Frame-1 merge when exactly one identified Antigravity account exists
+    // and there is no conflicting active future reset window (e.g. stale/expired cache
+    // or refresh still in flight on the Keychain server).
+    if (identifiedAntigravityKeys.size === 1) {
+      const onlyKey = [...identifiedAntigravityKeys][0]!;
+      if (!conflictingKeys.has(onlyKey)) {
+        return onlyKey;
+      }
+      return null;
+    }
 
-    const matchingUnidentified = unidentifiedAntigravity.filter((candidate) =>
-      sameAntigravityResets(resets, candidate.resets),
-    );
-    if (matchingUnidentified.length > 1) {
-      const canonical = matchingUnidentified.map((candidate) => candidate.signature).sort()[0]!;
-      return `antigravity:resets:${canonical}`;
+    if (unidentifiedAntigravity.length > 1) {
+      let hasConflict = false;
+      const matchedSignatures: string[] = [];
+      for (const candidate of unidentifiedAntigravity) {
+        const comparison = compareAntigravityResets(snapshot, candidate.snapshot);
+        if (comparison === "conflict") {
+          hasConflict = true;
+        } else if (comparison === "match" && candidate.signature) {
+          matchedSignatures.push(candidate.signature);
+        }
+      }
+      if (matchedSignatures.length > 1) {
+        const canonical = matchedSignatures.sort()[0]!;
+        return `antigravity:resets:${canonical}`;
+      }
+      if (!hasConflict && identifiedAntigravityKeys.size === 0) {
+        return "antigravity:unidentified";
+      }
     }
     return null;
   };

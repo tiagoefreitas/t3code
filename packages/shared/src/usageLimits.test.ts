@@ -1186,6 +1186,67 @@ describe("pooled account columns", () => {
       macEnv,
       linuxEnv,
     ]);
+
+    // Stale/expired cache on the unidentified Mac must merge immediately with the fresher identified server
+    const staleMac = provider({
+      ...macProvider,
+      usageLimits: {
+        checkedAt: "2026-12-19T06:00:00.000Z",
+        windows: sharedWindows.map((w) => ({
+          ...w,
+          resetsAt: w.kind === "session" ? "2026-12-19T10:30:00.000Z" : w.resetsAt,
+        })),
+      },
+    });
+    const staleMerged = collectLimitAccounts(
+      new Map([
+        [
+          macEnv,
+          { entry: { target: { label: "Stale Mac" } }, serverConfig: { providers: [staleMac] } },
+        ],
+        [
+          linuxEnv,
+          {
+            entry: { target: { label: "Linux server" } },
+            serverConfig: { providers: [linuxProvider] },
+          },
+        ],
+      ]),
+    );
+    expect(staleMerged).toHaveLength(1);
+    expect(staleMerged[0]?.environments.map((e) => e.environmentId)).toEqual([macEnv, linuxEnv]);
+
+    // Untouched 0%-used windows (no resetsAt yet) on the unidentified Mac also merge immediately
+    const untouchedMac = provider({
+      ...macProvider,
+      usageLimits: {
+        checkedAt: "2026-12-19T11:25:00.000Z",
+        windows: sharedWindows.map(({ resetsAt: _resetsAt, ...w }) => ({ ...w, usedPercent: 0 })),
+      },
+    });
+    const untouchedMerged = collectLimitAccounts(
+      new Map([
+        [
+          macEnv,
+          {
+            entry: { target: { label: "Untouched Mac" } },
+            serverConfig: { providers: [untouchedMac] },
+          },
+        ],
+        [
+          linuxEnv,
+          {
+            entry: { target: { label: "Linux server" } },
+            serverConfig: { providers: [linuxProvider] },
+          },
+        ],
+      ]),
+    );
+    expect(untouchedMerged).toHaveLength(1);
+    expect(untouchedMerged[0]?.environments.map((e) => e.environmentId)).toEqual([
+      macEnv,
+      linuxEnv,
+    ]);
   });
 });
 
