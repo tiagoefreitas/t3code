@@ -95,12 +95,13 @@ import {
   useWorkspaceTabControls,
   useWorkspaceTabsSelector,
 } from "./workspace/WorkspaceTabsContext";
-import { HomeListOptionsProvider } from "../home/home-list-options";
+import { HomeListOptionsProvider, liveHomeListFiltersAtom } from "../home/home-list-options";
 import { buildHomeProjectScopes, resolveHomeProjectFilterScope } from "../home/homeThreadList";
 import {
   newTaskDestination,
   newTaskFilteredProject,
   newTaskListEnvironmentId,
+  resolveLatestCreatedThreadProject,
 } from "../threads/new-task-project-selection";
 import { RenderErrorBoundary, RenderFailureView } from "../../components/RenderErrorBoundary";
 import { PaneContext } from "../../components/ui/Pane";
@@ -645,7 +646,7 @@ function AdaptiveWorkspaceLayoutContent(
         : undefined;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
-    const listFilters = saved?.threadListFilters;
+    const listFilters = appAtomRegistry.get(liveHomeListFiltersAtom) ?? saved?.threadListFilters;
     const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
     const listEnvironmentId = newTaskListEnvironmentId(listFilters?.environmentId, environments);
     const filteredScope = resolveHomeProjectFilterScope(
@@ -658,10 +659,18 @@ function AdaptiveWorkspaceLayoutContent(
         .filter((environment) => environment.connectionState === "connected")
         .map((environment) => environment.environmentId),
     );
+    const threads = appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
+    const latestProject = resolveLatestCreatedThreadProject({
+      projects,
+      threads,
+      environmentId: listEnvironmentId,
+      connectedEnvironmentIds,
+    });
     const destination = newTaskDestination({
       projects,
       requestId: uuidv4(),
       useLastProject: saved?.useLastProjectForNewThreads,
+      listEnvironmentId,
       currentProject: environmentId && projectId ? { environmentId, projectId } : undefined,
       filteredProject: filteredScope
         ? newTaskFilteredProject(
@@ -670,6 +679,9 @@ function AdaptiveWorkspaceLayoutContent(
             connectedEnvironmentIds,
             saved?.lastThreadProject,
           )
+        : undefined,
+      latestThreadProject: latestProject
+        ? { environmentId: latestProject.environmentId, projectId: latestProject.id }
         : undefined,
       lastProject: saved?.lastThreadProject,
     });

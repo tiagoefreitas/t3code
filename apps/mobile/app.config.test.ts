@@ -28,7 +28,7 @@ it.each(["prod"])("rejects APP_VARIANT=%j before selecting production IDs", asyn
 it("keeps the private Code Voice build separate from Android T3 Code, Preview and their updates", async () => {
   const config = await loadConfig("preview");
   expect(config.name).toBe("T3 Code Voice");
-  expect(config.android?.versionCode).toBe(618309);
+  expect(config.android?.versionCode).toBe(618310);
   expect(config.ios?.infoPlist?.CFBundleDisplayName).toBe("T3 Code Voice");
   expect(config.scheme).toBe("codevoice");
   expect(config.android?.package).toBe("com.t3tools.t3code.voice");

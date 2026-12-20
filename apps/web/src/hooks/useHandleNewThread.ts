@@ -25,6 +25,7 @@ import {
   deriveLogicalProjectKeyFromSettings,
   getProjectOrderKey,
   resolveGroupDefaultProject,
+  resolveLatestCreatedThreadProject,
   selectProjectGroupingSettings,
   type ProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
@@ -35,6 +36,7 @@ import {
   readThreadShells,
   useProjects,
   useQuietThreadShell,
+  useQuietThreadShells,
 } from "../state/entities";
 import {
   draftModelSelectionApplies,
@@ -451,15 +453,38 @@ export function resolveDefaultProjectRef(
   lastUsedProjectKey: string | null,
   fallbackReady = true,
   groupingSettings?: ProjectGroupingSettings,
+  threads?: ReadonlyArray<{
+    readonly environmentId: string;
+    readonly projectId: string;
+    readonly createdAt: string;
+    readonly deletedAt?: string | null | undefined;
+    readonly lineage?: { readonly relationshipToParent?: string | null | undefined } | undefined;
+  }>,
+  environmentId: string | null = null,
 ): ScopedProjectRef | null {
+  if (threads !== undefined && threads.length > 0) {
+    const latestFromThread = resolveLatestCreatedThreadProject({
+      projects,
+      threads,
+      environmentId,
+    });
+    if (latestFromThread) {
+      return scopeProjectRef(latestFromThread.environmentId, latestFromThread.id);
+    }
+  }
   const lastUsed = projects.find(
     (project) =>
       project.archivedAt == null &&
+      (environmentId === null || project.environmentId === environmentId) &&
       scopedProjectKey(scopeProjectRef(project.environmentId, project.id)) === lastUsedProjectKey,
   );
   if (lastUsed) return scopeProjectRef(lastUsed.environmentId, lastUsed.id);
   if (!fallbackReady) return null;
-  const liveProjects = projects.filter((project) => project.archivedAt == null);
+  const liveProjects = projects.filter(
+    (project) =>
+      project.archivedAt == null &&
+      (environmentId === null || project.environmentId === environmentId),
+  );
   const [firstProject] = orderItemsByPreferredIds({
     items: liveProjects,
     preferredIds: projectOrder,
@@ -490,6 +515,7 @@ export function useHandleNewThread() {
   const routeThreadRef = routeTarget?.kind === "server" ? routeTarget.threadRef : null;
   const routeDraftId = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const activeThread = useQuietThreadShell(routeThreadRef);
+  const threads = useQuietThreadShells();
   const getDraftThread = useComposerDraftStore((store) => store.getDraftThread);
   const activeDraftThread = useComposerDraftStore(() =>
     routeTarget
@@ -507,6 +533,7 @@ export function useHandleNewThread() {
     lastUsedProjectKey,
     defaultProjectFallbackReady,
     groupingSettings,
+    threads,
   );
 
   return {

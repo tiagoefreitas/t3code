@@ -239,11 +239,16 @@ vi.mock("../lib/utils", () => ({
   newDraftId: () => "draft-delayed",
   newThreadId: () => "thread-delayed",
 }));
-vi.mock("@t3tools/client-runtime/state/project-grouping", () => ({
-  deriveLogicalProjectKeyFromSettings: () => "remote-project",
-  getProjectOrderKey: () => "remote-project",
-  selectProjectGroupingSettings: () => ({}),
-}));
+vi.mock("@t3tools/client-runtime/state/project-grouping", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@t3tools/client-runtime/state/project-grouping")>();
+  return {
+    ...actual,
+    deriveLogicalProjectKeyFromSettings: () => "remote-project",
+    getProjectOrderKey: () => "remote-project",
+    selectProjectGroupingSettings: () => ({}),
+  };
+});
 vi.mock("../state/entities", () => {
   const project = {
     id: "project-remote",
@@ -406,5 +411,41 @@ describe("default project selection", () => {
         "last-used:project",
       ),
     ).toEqual({ environmentId: "first", projectId: "project" });
+    expect(
+      resolveDefaultProjectRef(projects, [], "last-used:project", true, undefined, [
+        {
+          environmentId: "last-used",
+          projectId: "project",
+          createdAt: "2026-11-08T00:00:00.000Z",
+        },
+        {
+          environmentId: "first",
+          projectId: "project",
+          createdAt: "2026-11-10T00:00:00.000Z",
+        },
+      ]),
+    ).toEqual({ environmentId: "first", projectId: "project" });
+    expect(
+      resolveDefaultProjectRef(
+        projects,
+        [],
+        "first:project",
+        true,
+        undefined,
+        [
+          {
+            environmentId: "last-used",
+            projectId: "project",
+            createdAt: "2026-11-08T00:00:00.000Z",
+          },
+          {
+            environmentId: "first",
+            projectId: "project",
+            createdAt: "2026-11-10T00:00:00.000Z",
+          },
+        ],
+        "last-used",
+      ),
+    ).toEqual({ environmentId: "last-used", projectId: "project" });
   });
 });

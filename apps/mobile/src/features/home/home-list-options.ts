@@ -38,6 +38,11 @@ interface HomeListOptionsContextValue {
 
 const HomeListOptionsContext = createContext<HomeListOptionsContextValue | null>(null);
 
+export const liveHomeListFiltersAtom = Atom.make<ThreadListFilters | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile-live-home-list-filters"),
+);
+
 export function HomeListOptionsProvider({
   children,
   projectGroupingMode,
@@ -47,7 +52,14 @@ export function HomeListOptionsProvider({
   readonly savedFilters?: ThreadListFilters | undefined;
 }>) {
   const registry = useContext(RegistryContext);
-  const [optionsAtom] = useState(() => Atom.make(defaultHomeListOptions(savedFilters)));
+  const [optionsAtom] = useState(() => {
+    const initial = defaultHomeListOptions(savedFilters);
+    registry.set(liveHomeListFiltersAtom, {
+      environmentId: initial.selectedEnvironmentId,
+      projectKey: initial.selectedProjectKey,
+    });
+    return Atom.make(initial);
+  });
   const options = useAtomValue(optionsAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   // Only the scope persists; the sort order is per session. Updates read the
@@ -60,11 +72,13 @@ export function HomeListOptionsProvider({
       next.selectedEnvironmentId !== current.selectedEnvironmentId ||
       next.selectedProjectKey !== current.selectedProjectKey
     ) {
+      const nextFilters: ThreadListFilters = {
+        environmentId: next.selectedEnvironmentId,
+        projectKey: next.selectedProjectKey,
+      };
+      registry.set(liveHomeListFiltersAtom, nextFilters);
       void savePreferences({
-        threadListFilters: {
-          environmentId: next.selectedEnvironmentId,
-          projectKey: next.selectedProjectKey,
-        },
+        threadListFilters: nextFilters,
       });
     }
   };

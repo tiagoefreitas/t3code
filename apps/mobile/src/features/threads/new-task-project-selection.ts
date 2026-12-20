@@ -3,6 +3,7 @@ import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operation
 import {
   isPickableProjectMember,
   isRepositoryRootProject,
+  resolveLatestCreatedThreadProject,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { repositoryGroupingKeyOf, type EnvironmentId, type ServerConfig } from "@t3tools/contracts";
@@ -241,27 +242,36 @@ export function newTaskListEnvironmentId(
   );
 }
 
+export { resolveLatestCreatedThreadProject };
+
 export function newTaskDestination(options: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly requestId: string;
   readonly useLastProject: boolean | undefined;
+  readonly listEnvironmentId?: EnvironmentId | null | undefined;
   readonly currentProject: ProjectRef | undefined;
   readonly filteredProject: ProjectRef | undefined;
+  readonly latestThreadProject?: ProjectRef | undefined;
   readonly lastProject: ProjectRef | undefined;
 }) {
-  const find = (ref: ProjectRef | undefined) =>
+  const matchesEnvironment = (project: EnvironmentProject) =>
+    options.listEnvironmentId == null || project.environmentId === options.listEnvironmentId;
+  const findLive = (ref: ProjectRef | undefined) =>
     ref &&
     options.projects.find(
-      (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
+      (project) =>
+        project.environmentId === ref.environmentId &&
+        project.id === ref.projectId &&
+        project.archivedAt == null &&
+        matchesEnvironment(project),
     );
-  // A remembered project that was archived since opens the picker; the current one still wins.
-  const last = find(options.lastProject);
   const project =
     options.useLastProject === false
       ? undefined
-      : (find(options.currentProject) ??
-        find(options.filteredProject) ??
-        (last?.archivedAt == null ? last : undefined));
+      : (findLive(options.filteredProject) ??
+        findLive(options.latestThreadProject) ??
+        findLive(options.currentProject) ??
+        findLive(options.lastProject));
   return project
     ? {
         draft: {

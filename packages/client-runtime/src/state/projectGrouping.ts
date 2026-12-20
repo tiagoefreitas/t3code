@@ -604,3 +604,94 @@ export function resolveProjectDisplayTitle(
   }
   return singleGroupRenameTitle(target.logicalKey, groupMembers) ?? project.title;
 }
+
+function parseIsoTimestampMs(value: string | null | undefined): number {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+/**
+ * Picks the live project where a top-level thread was most recently created,
+ * optionally scoped to one environment. Falls back to the most recently updated
+ * or created live project in that scope when no matching threads exist yet.
+ */
+export function resolveLatestCreatedThreadProject<
+  TProject extends Pick<
+    EnvironmentProject,
+    "id" | "environmentId" | "archivedAt" | "createdAt" | "updatedAt"
+  >,
+>(input: {
+  readonly projects: ReadonlyArray<TProject>;
+  readonly threads: ReadonlyArray<{
+    readonly environmentId: string;
+    readonly projectId: string;
+    readonly createdAt: string;
+    readonly deletedAt?: string | null | undefined;
+    readonly lineage?: { readonly relationshipToParent?: string | null | undefined } | undefined;
+  }>;
+  readonly environmentId: string | null;
+  readonly connectedEnvironmentIds?: ReadonlySet<string> | undefined;
+}): TProject | undefined {
+  const candidates = input.projects.filter(
+    (project) =>
+      project.archivedAt == null &&
+      (input.environmentId === null || project.environmentId === input.environmentId),
+  );
+  if (candidates.length === 0) return undefined;
+
+  const projectByKey = new Map<string, TProject>();
+  for (const project of candidates) {
+    projectByKey.set(`${project.environmentId}\0${project.id}`, project);
+  }
+
+  let bestProject: TProject | undefined;
+  let bestCreatedMs = Number.NEGATIVE_INFINITY;
+  let bestCreatedIso = "";
+  for (const thread of input.threads) {
+    if (thread.deletedAt != null) continue;
+    if (thread.lineage?.relationshipToParent === "subagent") continue;
+    if (input.environmentId !== null && thread.environmentId !== input.environmentId) continue;
+    const project = projectByKey.get(`${thread.environmentId}\0${thread.projectId}`);
+    if (project === undefined) continue;
+    const createdMs = parseIsoTimestampMs(thread.createdAt);
+    if (
+      bestProject === undefined ||
+      createdMs > bestCreatedMs ||
+      (createdMs === bestCreatedMs && thread.createdAt > bestCreatedIso)
+    ) {
+      bestProject = project;
+      bestCreatedMs = createdMs;
+      bestCreatedIso = thread.createdAt;
+    }
+  }
+  if (bestProject !== undefined) return bestProject;
+
+  const connected = input.connectedEnvironmentIds;
+  const fallbackPool =
+    input.environmentId === null && connected !== undefined && connected.size > 0
+      ? (() => {
+          const connectedCandidates = candidates.filter((project) =>
+            connected.has(project.environmentId),
+          );
+          return connectedCandidates.length > 0 ? connectedCandidates : candidates;
+        })()
+      : candidates;
+
+  let latestProject = fallbackPool[0];
+  let latestMs = Math.max(
+    parseIsoTimestampMs(latestProject?.updatedAt),
+    parseIsoTimestampMs(latestProject?.createdAt),
+  );
+  for (const project of fallbackPool.slice(1)) {
+    const projectMs = Math.max(
+      parseIsoTimestampMs(project.updatedAt),
+      parseIsoTimestampMs(project.createdAt),
+    );
+    if (projectMs > latestMs) {
+      latestProject = project;
+      latestMs = projectMs;
+    }
+  }
+  return latestProject;
+}

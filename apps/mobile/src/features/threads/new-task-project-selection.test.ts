@@ -11,6 +11,7 @@ import {
   newTaskListEnvironmentId,
   resolveDraftProjectSelection,
   resolveEnvironmentProjectMatch,
+  resolveLatestCreatedThreadProject,
   resolveNewTaskScratchOption,
 } from "./new-task-project-selection";
 
@@ -156,14 +157,17 @@ describe("newTaskDestination", () => {
   function destination(options: {
     readonly useLastProject: boolean | undefined;
     readonly projects: ReadonlyArray<EnvironmentProject>;
+    readonly listEnvironmentId?: EnvironmentId | null;
     readonly current?: EnvironmentProject;
     readonly filtered?: EnvironmentProject;
+    readonly latestThread?: EnvironmentProject;
     readonly last?: { readonly environmentId: string; readonly projectId: string };
   }) {
     return newTaskDestination({
       projects: options.projects,
       requestId: "request",
       useLastProject: options.useLastProject,
+      listEnvironmentId: options.listEnvironmentId,
       currentProject: options.current && {
         environmentId: options.current.environmentId,
         projectId: options.current.id,
@@ -172,26 +176,67 @@ describe("newTaskDestination", () => {
         environmentId: options.filtered.environmentId,
         projectId: options.filtered.id,
       },
+      latestThreadProject: options.latestThread && {
+        environmentId: options.latestThread.environmentId,
+        projectId: options.latestThread.id,
+      },
       lastProject: options.last,
     });
   }
 
-  it("starts in the current thread's project ahead of the filtered and remembered ones", () => {
-    const projects = [makeProject("remembered"), makeProject("current", "other-environment")];
+  it("prefers the filtered project, then latest created thread project ahead of viewed and remembered ones", () => {
+    const projects = [
+      makeProject("remembered"),
+      makeProject("current", "other-environment"),
+      makeProject("latest-created", "third-environment"),
+    ];
     expect(
       destination({
         useLastProject: true,
         projects,
         current: projects[1],
         filtered: projects[0],
+        latestThread: projects[2],
         last: { environmentId: "environment", projectId: "remembered" },
       }),
     ).toEqual({
-      draft: { requestId: "request", environmentId: "other-environment", projectId: "current" },
+      draft: { requestId: "request", environmentId: "environment", projectId: "remembered" },
+    });
+    expect(
+      destination({
+        useLastProject: true,
+        projects,
+        current: projects[1],
+        latestThread: projects[2],
+        last: { environmentId: "environment", projectId: "remembered" },
+      }),
+    ).toEqual({
+      draft: {
+        requestId: "request",
+        environmentId: "third-environment",
+        projectId: "latest-created",
+      },
     });
   });
 
-  it("starts in the remembered project of its own environment when there is no current one", () => {
+  it("stays inside the filtered environment instead of jumping to a thread or last project on another host", () => {
+    const macProject = makeProject("mac-proj", "mac");
+    const serverProject = makeProject("server-proj", "server");
+    expect(
+      destination({
+        useLastProject: true,
+        projects: [macProject, serverProject],
+        listEnvironmentId: EnvironmentId.make("server"),
+        current: macProject,
+        latestThread: serverProject,
+        last: { environmentId: "mac", projectId: "mac-proj" },
+      }),
+    ).toEqual({
+      draft: { requestId: "request", environmentId: "server", projectId: "server-proj" },
+    });
+  });
+
+  it("starts in the remembered project of its own environment when there is no current or latest thread one", () => {
     const projects = [makeProject("chosen"), makeProject("chosen", "other-environment")];
     expect(
       destination({
@@ -212,9 +257,76 @@ describe("newTaskDestination", () => {
         projects: [only],
         current: only,
         filtered: only,
+        latestThread: only,
         last: { environmentId: "environment", projectId: "only" },
       }),
     ).toEqual(picker);
+  });
+});
+
+describe("resolveLatestCreatedThreadProject", () => {
+  it("picks the latest created thread's project on the filtered environment or globally when unfiltered", () => {
+    const macOld = makeProject("mac-old", "mac");
+    const macNew = makeProject("mac-new", "mac");
+    const serverOld = makeProject("server-old", "server");
+    const serverNew = makeProject("server-new", "server");
+    const projects = [macOld, macNew, serverOld, serverNew];
+    const threads = [
+      { environmentId: "mac", projectId: "mac-old", createdAt: "2026-12-18T10:00:00.000Z" },
+      { environmentId: "server", projectId: "server-old", createdAt: "2026-12-18T12:00:00.000Z" },
+      { environmentId: "server", projectId: "server-new", createdAt: "2026-12-19T14:00:00.000Z" },
+      { environmentId: "mac", projectId: "mac-new", createdAt: "2026-12-20T09:00:00.000Z" },
+      // Subagent and deleted threads must not override user-created threads.
+      {
+        environmentId: "server",
+        projectId: "server-old",
+        createdAt: "2026-12-20T15:00:00.000Z",
+        lineage: { relationshipToParent: "subagent" },
+      },
+      {
+        environmentId: "mac",
+        projectId: "mac-old",
+        createdAt: "2026-12-20T16:00:00.000Z",
+        deletedAt: "2026-12-20T16:01:00.000Z",
+      },
+    ];
+
+    expect(
+      resolveLatestCreatedThreadProject({
+        projects,
+        threads,
+        environmentId: "server",
+      }),
+    ).toBe(serverNew);
+
+    expect(
+      resolveLatestCreatedThreadProject({
+        projects,
+        threads,
+        environmentId: null,
+      }),
+    ).toBe(macNew);
+  });
+
+  it("falls back to the most recently updated project in the filtered environment when it has no threads", () => {
+    const older = {
+      ...makeProject("older", "server"),
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    };
+    const newer = {
+      ...makeProject("newer", "server"),
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    };
+    const otherHost = makeProject("mac-proj", "mac");
+    expect(
+      resolveLatestCreatedThreadProject({
+        projects: [older, newer, otherHost],
+        threads: [
+          { environmentId: "mac", projectId: "mac-proj", createdAt: "2026-12-20T12:00:00.000Z" },
+        ],
+        environmentId: "server",
+      }),
+    ).toBe(newer);
   });
 });
 
