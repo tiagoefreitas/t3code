@@ -78,6 +78,7 @@ export interface LocalFilePathFallbackEntry {
  * their inline chips, folds large pastes into text attachments, and confirms removing a referenced image.
  */
 export function useComposerAttachmentIntake(input: {
+  readonly textOnly?: boolean;
   readonly activeThreadId: ChatComposerProps["activeThreadId"];
   readonly activePendingProgress: PendingUserInputProgress | null;
   readonly activePendingIsResponding: boolean;
@@ -171,6 +172,7 @@ export function useComposerAttachmentIntake(input: {
     },
   ): Promise<{ readonly inserted: boolean; readonly staged: number }> => {
     const notStaged = { inserted: false, staged: 0 };
+    if (input.textOnly) return notStaged;
     if (!activeThreadId || files.length === 0 || isRevertingCheckpointRef.current) return notStaged;
     if (
       pendingUserInputs.length > 0 &&
@@ -606,7 +608,7 @@ It is referenced in your text; removing it also removes every reference.`,
     bypassAutoAttachment: boolean,
     selectionOverride?: { start: number; end: number },
   ): boolean => {
-    if (isLiteralPendingAnswer) return false;
+    if (input.textOnly || isLiteralPendingAnswer) return false;
     const questionCanAttach =
       pendingUserInputs.length === 0 ||
       (supportsQuestionAttachments &&

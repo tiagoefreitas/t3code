@@ -347,6 +347,7 @@ import {
   readEnvironmentScope,
   readPreparedConnection,
   useEnvironmentScope,
+  useFleetTextOnly,
   usePreparedConnection,
 } from "../../state/session";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
@@ -802,6 +803,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     canMoveEditingQueuedMessageToStash,
     onMoveEditingQueuedMessageToStash,
   } = props;
+  const fleetTextOnly = useFleetTextOnly(environmentId);
   const {
     activePendingProgress: incomingPendingProgress,
     activePendingResolvedAnswers,
@@ -1654,6 +1656,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const showComposerTopDrawer = pendingUserInputs.length > 0;
   const showCollapsedMobilePromptRow = isComposerCollapsedMobile;
   const showComposerAttachAction =
+    !fleetTextOnly &&
     fileStagingLimit !== null &&
     (!activePendingProgress ||
       (supportsQuestionAttachments &&
@@ -3744,6 +3747,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const { addComposerAttachments, stageComposerAttachments, removeComposerImage, foldPastedText } =
     useComposerAttachmentIntake({
+      textOnly: fleetTextOnly,
       activeThreadId,
       activePendingProgress,
       activePendingIsResponding,
@@ -3775,6 +3779,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
 
   const addComposerAttachmentsAndFocus = (files: File[]) => {
+    if (fleetTextOnly) return;
     const draftKey = attachmentTargetKeyRef.current;
     // Inserting a chip refocuses the editor after the draft renders. Intake can finish after a
     // switch to another chat; leave that chat's focus alone.
@@ -3847,6 +3852,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
 
   const addComposerFolders = (folders: File[]) => {
+    if (fleetTextOnly) return;
     const target = resolveFolderTarget();
     if (target === "remote") {
       toastManager.add({
@@ -3904,6 +3910,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     event: React.ClipboardEvent<HTMLElement>,
     readClipboard: (plainTextOnly: boolean) => PastedComposerClipboard,
   ) => {
+    if (fleetTextOnly) {
+      const paste = readClipboard(true);
+      if (!paste.text) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     const { files, folders, unreadyImages } = splitTransferredFiles(event.clipboardData);
     const bypassAutoAttachment = consumePasteAsTextShortcut(pasteAsTextShortcutUntilRef);
     if (
@@ -4240,7 +4254,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       getAttachmentTargetKey: () => attachmentTargetKeyRef.current,
       attachmentLimitFor: (threadRef, file) => {
-        if (!composerBelongsToThread(threadRef)) return null;
+        if (fleetTextOnly || !composerBelongsToThread(threadRef)) return null;
         // Images are compressed during intake, so only the app ceiling applies before reading.
         if (classifyComposerAttachmentFile(file) !== "file") {
           return { maxBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES };
@@ -4250,7 +4264,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           : { maxBytes: fileStagingLimit };
       },
       attachLocalFilePathToThread: (threadRef, path) => {
-        if (!composerBelongsToThread(threadRef)) return null;
+        if (fleetTextOnly || !composerBelongsToThread(threadRef)) return null;
         // The caller can upload instead, so the backend must be known to share this disk.
         if (resolveFolderTarget(false) === "remote") return Promise.resolve(false);
         return insertLocalFileFallbackPathsStable([{ path, fallbackError: "" }], {
@@ -5010,7 +5024,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? gt`Choose a project above to start a thread`
                               : showProviderUnavailable
                                 ? gt`Enable a provider in Settings to send a message`
-                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                                : fleetTextOnly
+                                  ? gt`Ask anything...`
+                                  : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                       }
                       placeholderSuffix={
                         offeredPromptSuggestion !== null ? (

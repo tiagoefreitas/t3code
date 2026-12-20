@@ -12,6 +12,7 @@ import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
+import { fleetRemoteOnly } from "./app/FleetRemoteOnly.ts";
 import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
 
 declare const __T3CODE_BUILD_CONNECT_CONFIG__: NonNullable<DesktopBridge["connectConfig"]> | null;
@@ -174,10 +175,14 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false;
     return cachedLocalEnvironmentEnabled;
   },
-  setLocalEnvironmentEnabled: (enabled) => {
-    cachedLocalEnvironmentEnabled = undefined;
-    return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
-  },
+  ...(fleetRemoteOnly
+    ? {}
+    : {
+        setLocalEnvironmentEnabled: (enabled: boolean) => {
+          cachedLocalEnvironmentEnabled = undefined;
+          return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
+        },
+      }),
   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
   setClientSettings: (settings) =>

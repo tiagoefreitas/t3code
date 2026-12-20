@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { isFleetClient } from "../env";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 
@@ -24,6 +25,16 @@ export const environmentSessionStatesAtom = environmentAtomList(
 );
 
 const EMPTY_SESSION_STATE_ATOM = Atom.make(AsyncResult.initial<AuthSessionState>());
+
+export function useFleetTextOnly(environmentId: EnvironmentId | null): boolean {
+  const restricted = useAtomValue(
+    environmentId === null
+      ? EMPTY_SESSION_STATE_ATOM
+      : environmentSession.sessionStateAtom(environmentId),
+    (state) => state._tag === "Success" && state.value.fleetTextOnly === true,
+  );
+  return isFleetClient || restricted;
+}
 
 export function useEnvironmentScope(
   environmentId: EnvironmentId | null,

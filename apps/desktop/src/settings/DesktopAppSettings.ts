@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { fleetRemoteOnly } from "../app/FleetRemoteOnly.ts";
 import {
   DEFAULT_LINUX_PASSWORD_STORE,
   normalizeLinuxPasswordStorePreference,
@@ -77,7 +78,7 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   customFrontend: null,
-  localEnvironmentEnabled: true,
+  localEnvironmentEnabled: !fleetRemoteOnly,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
   mainWindowMaximized: false,
@@ -237,8 +238,8 @@ function normalizeDesktopSettingsDocument(
     (parsed.wslBackendEnabled === undefined && parsed.wslMode === "wsl");
 
   return {
-    customFrontend: parsed.customFrontend ?? null,
-    localEnvironmentEnabled: parsed.localEnvironmentEnabled !== false,
+    customFrontend: fleetRemoteOnly ? null : (parsed.customFrontend ?? null),
+    localEnvironmentEnabled: !fleetRemoteOnly && parsed.localEnvironmentEnabled !== false,
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
@@ -391,6 +392,7 @@ function setWslOnly(settings: DesktopSettings, enabled: boolean): DesktopSetting
 }
 
 function setLocalEnvironmentEnabled(settings: DesktopSettings, enabled: boolean): DesktopSettings {
+  if (fleetRemoteOnly) return settings;
   return settings.localEnvironmentEnabled === enabled
     ? settings
     : { ...settings, localEnvironmentEnabled: enabled };
@@ -636,7 +638,7 @@ export const make = Effect.gen(function* () {
       return yield* persist((settings) => setWslOnly(settings, enabled));
     }),
     setCustomFrontend: Effect.fn("desktop.settings.setCustomFrontend")((customFrontend) =>
-      persist((settings) => ({ ...settings, customFrontend })),
+      persist((settings) => (fleetRemoteOnly ? settings : { ...settings, customFrontend })),
     ),
     setLocalEnvironmentEnabled: Effect.fn("desktop.settings.setLocalEnvironmentEnabled")(
       function* (enabled) {

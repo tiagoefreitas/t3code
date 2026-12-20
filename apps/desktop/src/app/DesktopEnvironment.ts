@@ -15,6 +15,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
+import { fleetRemoteOnly } from "./FleetRemoteOnly.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
 
@@ -146,8 +147,21 @@ const make = Effect.fn("desktop.environment.make")(function* (
   input: MakeDesktopEnvironmentInput,
 ): Effect.fn.Return<DesktopEnvironment["Service"], Config.ConfigError, Path.Path> {
   const path = yield* Path.Path;
-  const config = yield* DesktopConfig.DesktopConfig;
   const homeDirectory = input.homeDirectory;
+  const inherited = yield* DesktopConfig.DesktopConfig;
+  const fleetRoot = path.join(homeDirectory, ".local", "state", "t3-fleet-desktop");
+  // The Linux fleet build owns its T3 state, Chromium profile and instance lock
+  // even when launched from a terminal configured for the personal Desktop.
+  const config = fleetRemoteOnly
+    ? {
+        ...inherited,
+        devServerUrl: Option.none<URL>(),
+        xdgConfigHome: Option.some(path.join(fleetRoot, "config")),
+        xdgDataHome: Option.some(path.join(fleetRoot, "data")),
+        t3Home: Option.some(path.join(fleetRoot, "t3")),
+        appUserModelIdOverride: Option.some("pt.volter.t3code.fleet"),
+      }
+    : inherited;
   const devServerUrl = config.devServerUrl;
   const isDevelopment = Option.isSome(devServerUrl);
   const appDataDirectory =

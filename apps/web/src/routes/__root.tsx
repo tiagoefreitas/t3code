@@ -16,6 +16,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
+import { FleetSessionBoundary } from "../components/FleetSessionBoundary";
 import { CommandPalette } from "../components/CommandPalette";
 import { CustomSnoozeDialogHost, UseInAnotherAppDialogHost } from "../components/LazyRootDialogs";
 import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
@@ -46,7 +47,7 @@ import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { SharedTooltipProvider } from "../components/ui/shared-tooltip";
 import { AnchoredToastProvider, ToastProvider } from "../components/ui/toast";
-import { isElectron } from "../env";
+import { isElectron, isFleetClient } from "../env";
 import { useClientSettings } from "../hooks/useSettings";
 import {
   deriveLogicalProjectKeyFromSettings,
@@ -232,7 +233,7 @@ function RootRouteBranch() {
     </CommandPalette>
   );
 
-  return (
+  const application = (
     <>
       <ChatGptWelcomeCoordinator />
       {/* Outside the Welcome/app branch: leaving Welcome remounts that subtree, which would drop
@@ -260,6 +261,23 @@ function RootRouteBranch() {
       {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
       <ThemeEditorHost />
     </>
+  );
+  if (!isFleetClient) return application;
+  return (
+    <FleetSessionBoundary
+      recovery={
+        pathname === "/settings/connections" ? (
+          <>
+            <ConfirmDialogHost />
+            <AppSidebarLayout showSidebar={false}>
+              <Outlet />
+            </AppSidebarLayout>
+          </>
+        ) : null
+      }
+    >
+      {application}
+    </FleetSessionBoundary>
   );
 }
 

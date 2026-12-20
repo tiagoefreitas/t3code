@@ -159,6 +159,31 @@ describe("lastVisitedAtAtom", () => {
   });
 });
 
+describe("errorAtom", () => {
+  it("preserves the thread error as data across a disconnect and recovery", () => {
+    const state = Atom.make(AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE));
+    const details = createEnvironmentThreadDetailAtoms(() => state);
+    const ref = { environmentId: EnvironmentId.make("remote"), threadId: v2ThreadId };
+    const error = details.errorAtom(ref);
+    const registry = AtomRegistry.make();
+    const unmount = registry.mount(error);
+    try {
+      expect(registry.get(error)).toBeNull();
+      const failure = "Connection closed";
+      registry.set(
+        state,
+        AsyncResult.success({ ...EMPTY_ENVIRONMENT_THREAD_STATE, error: Option.some(failure) }),
+      );
+      expect(registry.get(error)).toBe(failure);
+      registry.set(state, AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE));
+      expect(registry.get(error)).toBeNull();
+    } finally {
+      unmount();
+      registry.dispose();
+    }
+  });
+});
+
 describe("quietThreadAtom", () => {
   const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
 

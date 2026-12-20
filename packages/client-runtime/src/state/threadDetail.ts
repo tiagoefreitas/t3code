@@ -649,7 +649,9 @@ export function createEnvironmentThreadDetailAtoms<E>(
     ),
   );
   const errorAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).error)).pipe(
+    // Schema.TaggedError also implements Effect. Preserve the error as data
+    // when a live thread disconnects after the selector already returned null.
+    Atom.readable((get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).error)).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-error:${key}`),
     ),

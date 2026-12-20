@@ -12,7 +12,7 @@ import { useLocation, useMatches, useRouter, type AnyRouter } from "@tanstack/re
 
 import { moveWorkspaceFocus, workspaceAreaProps } from "../lib/workspaceFocus";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
-import { isElectron } from "../env";
+import { isElectron, isFleetClient } from "../env";
 import {
   releaseThreadUndoShortcut,
   threadUndoClaimsShortcut,
@@ -509,9 +509,13 @@ export function AppSidebarLayout({
           </>
         ) : null}
         {children}
-        <BackgroundThreadAnnouncer />
-        <SidebarControl showSidebar={showSidebar} />
-        {isElectron ? <HistorySwipeNavigation /> : null}
+        {!isFleetClient || showSidebar ? (
+          <>
+            <BackgroundThreadAnnouncer />
+            <SidebarControl showSidebar={showSidebar} />
+            {isElectron ? <HistorySwipeNavigation /> : null}
+          </>
+        ) : null}
       </SidebarProvider>
     </PanelAnimationSuppressionProvider>
   );

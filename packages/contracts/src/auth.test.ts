@@ -10,10 +10,27 @@ import {
   authScopeResponse,
   AuthSessionState,
   sessionGrantsScope,
+  sessionHasLegacyPermissions,
 } from "./auth.ts";
 import { EnvironmentAuthInvalidError } from "./environmentHttp.ts";
 
 describe("authorization grants", () => {
+  it("distinguishes a limited fleet session without adding any permissions", () => {
+    const minimal = {
+      authenticated: true,
+      ...authScopeResponse(["orchestration:read", "orchestration:operate"]),
+    };
+    const fleet = { ...minimal, fleetTextOnly: true as const };
+    expect(sessionHasLegacyPermissions(minimal)).toBe(true);
+    expect(sessionHasLegacyPermissions(fleet)).toBe(false);
+    expect(sessionGrantsScope(fleet, "orchestration:read")).toBe(true);
+    expect(sessionGrantsScope(fleet, "filesystem:read")).toBe(false);
+    expect(sessionGrantsScope(fleet, "terminal:operate")).toBe(false);
+    expect(
+      sessionGrantsScope({ authenticated: true, fleetTextOnly: true }, "orchestration:operate"),
+    ).toBe(false);
+  });
+
   it("decodes legacy review credentials without offering them in new grants", () => {
     const decodeAuthEnvironmentScopes = Schema.decodeSync(AuthEnvironmentScopes);
 
