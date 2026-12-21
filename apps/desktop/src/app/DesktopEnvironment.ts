@@ -149,13 +149,17 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const path = yield* Path.Path;
   const homeDirectory = input.homeDirectory;
   const inherited = yield* DesktopConfig.DesktopConfig;
-  const fleetRoot = path.join(homeDirectory, ".local", "state", "t3-fleet-desktop");
-  // The Linux fleet build owns its T3 state, Chromium profile and instance lock
+  const fleetRoot =
+    input.platform === "win32"
+      ? path.join(homeDirectory, "AppData", "Local", "T3CodeFleet", "desktop")
+      : path.join(homeDirectory, ".local", "state", "t3-fleet-desktop");
+  // The fleet build owns its T3 state, Chromium profile and instance lock
   // even when launched from a terminal configured for the personal Desktop.
   const config = fleetRemoteOnly
     ? {
         ...inherited,
         devServerUrl: Option.none<URL>(),
+        appDataDirectory: Option.some(path.join(fleetRoot, "config")),
         xdgConfigHome: Option.some(path.join(fleetRoot, "config")),
         xdgDataHome: Option.some(path.join(fleetRoot, "data")),
         t3Home: Option.some(path.join(fleetRoot, "t3")),
@@ -180,7 +184,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const rootDir = path.resolve(input.dirname, "../../..");
   const appRoot = input.isPackaged ? input.appPath : rootDir;
   const serverRoot =
-    input.isPackaged && input.platform === "win32"
+    !fleetRemoteOnly && input.isPackaged && input.platform === "win32"
       ? path.join(input.resourcesPath, "server.asar")
       : appRoot;
   const branding = resolveDesktopAppBranding({

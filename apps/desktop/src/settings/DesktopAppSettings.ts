@@ -244,16 +244,16 @@ function normalizeDesktopSettingsDocument(
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
     serverExposureMode:
-      parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
+      !fleetRemoteOnly && parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
     tailscaleServePort: normalizeTailscaleServePort(parsed.tailscaleServePort),
     updateChannel: updateChannelConfiguredByUser
       ? Option.getOrElse(parsedUpdateChannel, () => defaultSettings.updateChannel)
       : defaultSettings.updateChannel,
     updateChannelConfiguredByUser,
-    wslBackendEnabled,
-    wslDistro: normalizeWslDistro(parsed.wslDistro),
-    wslOnly: parsed.wslOnly === true,
+    wslBackendEnabled: !fleetRemoteOnly && wslBackendEnabled,
+    wslDistro: fleetRemoteOnly ? null : normalizeWslDistro(parsed.wslDistro),
+    wslOnly: !fleetRemoteOnly && parsed.wslOnly === true,
   };
 }
 
@@ -309,6 +309,7 @@ function setServerExposureMode(
   settings: DesktopSettings,
   requestedMode: DesktopServerExposureMode,
 ): DesktopSettings {
+  if (fleetRemoteOnly) return settings;
   return settings.serverExposureMode === requestedMode
     ? settings
     : {
@@ -364,6 +365,7 @@ function setUpdateChannel(
 }
 
 function setWslBackendEnabled(settings: DesktopSettings, enabled: boolean): DesktopSettings {
+  if (fleetRemoteOnly) return settings;
   return settings.wslBackendEnabled === enabled
     ? settings
     : {
@@ -373,6 +375,7 @@ function setWslBackendEnabled(settings: DesktopSettings, enabled: boolean): Desk
 }
 
 function setWslDistro(settings: DesktopSettings, distro: string | null): DesktopSettings {
+  if (fleetRemoteOnly) return settings;
   const normalized = normalizeWslDistro(distro);
   return settings.wslDistro === normalized
     ? settings
@@ -383,6 +386,7 @@ function setWslDistro(settings: DesktopSettings, distro: string | null): Desktop
 }
 
 function setWslOnly(settings: DesktopSettings, enabled: boolean): DesktopSettings {
+  if (fleetRemoteOnly) return settings;
   return settings.wslOnly === enabled
     ? settings
     : {
