@@ -2324,12 +2324,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     });
   };
   const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
+  // A list made up entirely of attention rows is still a visible list.
+  const hasUnsettledThreads =
+    attentionThreads.length > 0 ||
+    pinnedThreads.length > 0 ||
+    activeThreads.length > 0 ||
+    workingThreads.length > 0 ||
+    snoozedThreads.length > 0;
   // Subscribe to draft content only when an otherwise empty sidebar could toggle its empty state.
   const canShowEmptyState =
     !isSearchingThreads &&
     !hasProjectFolders &&
-    pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
-      0 &&
+    !hasUnsettledThreads &&
     (settledCount === 0 || scopedProjectGroups.length > 0);
   const showEmptyState = useComposerDraftStore(
     (store) =>
@@ -2376,16 +2382,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ];
       });
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
-    if (
-      !hasProjectFolders &&
-      attentionThreads.length +
-        pinnedThreads.length +
-        activeThreads.length +
-        workingThreads.length +
-        snoozedThreads.length +
-        settledCount ===
-        0
-    ) {
+    if (!hasProjectFolders && !hasUnsettledThreads && settledCount === 0) {
       return [];
     }
     const items: SidebarListItem[] = [];
