@@ -1300,7 +1300,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const voicePhase = useVoicePhaseFor(routeThreadRef);
   const voiceEngaged = voicePhase !== "idle";
   // A conversation stays stoppable here even if its provider stopped offering voice.
-  const voiceSupported = voiceAvailability.kind !== "unsupported" || voiceEngaged;
+  const voiceSupported =
+    !fleetTextOnly && (voiceAvailability.kind !== "unsupported" || voiceEngaged);
   const voiceDraftLaunchingRef = useRef(false);
   const toggleVoice = useStableCallback(() => {
     if (voiceMode.isActiveFor(routeThreadRef)) {
@@ -2373,6 +2374,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const voiceMicrophoneReserved = useVoiceMicrophoneReserved();
   const dictationDisabled =
+    fleetTextOnly ||
     voiceMicrophoneReserved ||
     !canOperateThread ||
     environmentUnavailable !== null ||
@@ -2577,7 +2579,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !speechInput.available && !speechDownload && !speechInput.busyElsewhere;
   const speechControls =
     // Another draft's recording dims this mic in place, so the footer keeps its width.
-    voiceSupported || !needsDictationSetup ? (
+    !fleetTextOnly && (voiceSupported || !needsDictationSetup) ? (
       <>
         <ComposerSpeechNotice
           state={speechInput.state}
