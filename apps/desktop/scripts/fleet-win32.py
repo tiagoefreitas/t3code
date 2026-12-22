@@ -166,7 +166,7 @@ def assemble(out, runtime, renderer, cache):
         generated = DESKTOP / "dist-electron"
         for name, marker in (
             ("main.cjs", b"T3CodeFleet"),
-            ("boot.cjs", b"pt.volter.t3code.fleet"),
+            ("boot.cjs", b"com.t3tools.t3code.fleet"),
             ("preload.cjs", b"getLocalEnvironment"),
         ):
             check(marker in (generated / name).read_bytes(), "not a fleet build " + name)

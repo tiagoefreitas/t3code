@@ -163,7 +163,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
         xdgConfigHome: Option.some(path.join(fleetRoot, "config")),
         xdgDataHome: Option.some(path.join(fleetRoot, "data")),
         t3Home: Option.some(path.join(fleetRoot, "t3")),
-        appUserModelIdOverride: Option.some("pt.volter.t3code.fleet"),
+        appUserModelIdOverride: Option.some("com.t3tools.t3code.fleet"),
       }
     : inherited;
   const devServerUrl = config.devServerUrl;

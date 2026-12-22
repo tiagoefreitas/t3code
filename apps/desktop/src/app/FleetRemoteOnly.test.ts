@@ -54,7 +54,7 @@ describe("Fleet remote-only build", () => {
           );
           assert.equal(e.clientAssetsDir, e.path.join(app, "apps/server/dist/client"));
           assert.equal(e.appDataDirectory, e.path.join(root, "config"));
-          assert.equal(e.appUserModelId, "pt.volter.t3code.fleet");
+          assert.equal(e.appUserModelId, "com.t3tools.t3code.fleet");
           assert.isFalse(e.isDevelopment);
           assert.equal(
             yield* DesktopUserData.resolveUserDataPath(e),
