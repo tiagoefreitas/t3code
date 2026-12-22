@@ -348,6 +348,7 @@ import {
   readPreparedConnection,
   useEnvironmentScope,
   useFleetTextOnly,
+  useFleetVoiceEnabled,
   usePreparedConnection,
 } from "../../state/session";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
@@ -1276,6 +1277,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? selectedInstanceId
       : (voiceThread?.providerInstanceId ?? selectedInstanceId);
   const macVoiceAccess = useDesktopVoiceAccess(environmentId);
+  const fleetVoiceAccess = useFleetVoiceEnabled(environmentId);
   const voiceProvider = providerStatuses.find(
     (provider) => provider.instanceId === voiceProviderInstanceId,
   );
@@ -1293,6 +1295,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           : null;
   const voiceAvailability = resolveVoiceAvailability({
     macVoiceAccess,
+    fleetVoiceAccess,
     provider: voiceProvider,
     canOperateThread,
     blockedReason: voiceBlockedReason,

@@ -36,7 +36,7 @@ export function FleetSessionBoundary({
       environment.connection.phase !== "connected" ||
       session?._tag !== "Success" ||
       session.waiting ||
-      session.value.fleetTextOnly !== true
+      (session.value.fleetTextOnly !== true && session.value.fleetVoiceEnabled !== true)
     );
   });
   if (!unavailable) return children;

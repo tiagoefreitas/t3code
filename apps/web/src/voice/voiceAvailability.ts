@@ -18,13 +18,14 @@ export function resolveVoiceAvailability(input: {
     | null
     | undefined;
   readonly macVoiceAccess?: boolean;
+  readonly fleetVoiceAccess?: boolean;
   readonly canOperateThread?: boolean;
   /** Optional prerequisite preventing a draft or offline thread from starting voice yet. */
   readonly blockedReason?: string | null;
 }): VoiceAvailability {
   const { provider } = input;
   const helper =
-    input.macVoiceAccess &&
+    (input.macVoiceAccess || input.fleetVoiceAccess) &&
     provider?.enabled &&
     provider.installed &&
     (provider.driver === "pi" ||

@@ -126,6 +126,7 @@ export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentSco
 export interface SessionGrantInput {
   readonly authenticated: boolean;
   readonly fleetTextOnly?: true | undefined;
+  readonly fleetVoiceEnabled?: true | undefined;
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope> | undefined;
   readonly permissions?: ReadonlyArray<AuthEnvironmentScope> | undefined;
   readonly auth?: { readonly serverUpdateScope?: string | undefined } | undefined;
@@ -148,6 +149,7 @@ export function sessionHasLegacyPermissions(session: SessionGrantInput): boolean
   return (
     session.authenticated &&
     session.fleetTextOnly !== true &&
+    session.fleetVoiceEnabled !== true &&
     permissions !== undefined &&
     permissions.every((scope) => legacyScopes.has(scope)) &&
     Object.values(legacyParents).some((parent) => permissions.includes(parent))
@@ -541,6 +543,8 @@ export const AuthSessionState = Schema.Struct({
   authenticated: Schema.Boolean,
   /** Presentation only. Fleet sessions intentionally hold only the two orchestration scopes. */
   fleetTextOnly: Schema.optionalKey(Schema.Literal(true)),
+  /** Presentation only. Set when the fleet gateway authorizes ChatGPT OAuth voice signaling. */
+  fleetVoiceEnabled: Schema.optionalKey(Schema.Literal(true)),
   auth: ServerAuthDescriptor,
   scopes: Schema.optionalKey(AuthEnvironmentScopes),
   permissions: authScopeResponseFields.permissions,

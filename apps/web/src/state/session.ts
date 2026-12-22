@@ -26,13 +26,29 @@ export const environmentSessionStatesAtom = environmentAtomList(
 
 const EMPTY_SESSION_STATE_ATOM = Atom.make(AsyncResult.initial<AuthSessionState>());
 
+export function useFleetVoiceEnabled(environmentId: EnvironmentId | null): boolean {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_SESSION_STATE_ATOM
+      : environmentSession.sessionStateAtom(environmentId),
+    (state) => state._tag === "Success" && state.value.fleetVoiceEnabled === true,
+  );
+}
+
+export function hasFleetVoiceEnabled(environmentId: EnvironmentId): boolean {
+  const state = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
+  return state._tag === "Success" && state.value.fleetVoiceEnabled === true;
+}
+
 export function useFleetTextOnly(environmentId: EnvironmentId | null): boolean {
+  const voiceEnabled = useFleetVoiceEnabled(environmentId);
   const restricted = useAtomValue(
     environmentId === null
       ? EMPTY_SESSION_STATE_ATOM
       : environmentSession.sessionStateAtom(environmentId),
     (state) => state._tag === "Success" && state.value.fleetTextOnly === true,
   );
+  if (voiceEnabled) return false;
   return isFleetClient || restricted;
 }
 

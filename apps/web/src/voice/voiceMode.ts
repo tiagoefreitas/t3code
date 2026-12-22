@@ -6,6 +6,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   VoiceModeController,
   describeVoiceEnd,
+  makeDirectCodexVoiceOpener,
   makeVoiceSessionOpener,
   makeVoiceThreadLauncher,
   makeVoiceSessionValidator,
@@ -15,6 +16,7 @@ import {
   type VoicePeerConnection,
   type VoiceSessionTarget,
 } from "@t3tools/client-runtime/voice-mode";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { AtomRegistry } from "effect/reactivity";
 import { useSyncExternalStore } from "react";
@@ -24,7 +26,10 @@ import { getMicrophone, playRemoteAudio, finishDictationNotice } from "./voiceMe
 import { hasPresentedActiveVoiceInput } from "../speech/voiceInputSession";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { hasFleetVoiceEnabled, readPreparedConnection } from "../state/session";
+import { environmentThreadDetails } from "../state/threads";
 import type { VoiceAvailability } from "./voiceAvailability";
 import { desktopVoiceAllowed, openDesktopVoice, resolveDesktopVoiceDriver } from "./macVoice";
 
@@ -44,6 +49,58 @@ const runOnConnectionRuntime = (
 
 const openSession = makeVoiceSessionOpener(runOnConnectionRuntime, m);
 
+async function getVoiceRegistry(signal: AbortSignal) {
+  const runtime = await Effect.runPromise(
+    AtomRegistry.getResult(appAtomRegistry, connectionAtomRuntime),
+    { signal },
+  );
+  return Context.get(runtime, EnvironmentRegistry.EnvironmentRegistry);
+}
+
+function openFleetVoice(
+  input: Parameters<VoiceModePlatform["openSession"]>[0],
+  handlers: Parameters<VoiceModePlatform["openSession"]>[1],
+) {
+  const envId = EnvironmentId.make(input.environmentId);
+  const opener = makeDirectCodexVoiceOpener({
+    creationSource: "web",
+    appAtomRegistry,
+    threadState: environmentThreadDetails.stateAtom,
+    getRegistry: getVoiceRegistry,
+    getTokens: async () => ({
+      access: "fleet-server-proxied",
+      refresh: "",
+      expires: Number.MAX_SAFE_INTEGER,
+      accountId: "fleet-server-proxied",
+    }),
+    uuid: randomUUID,
+    resolveDriver: resolveDesktopVoiceDriver,
+    fetchFn: async (_url, init) => {
+      const prepared = readPreparedConnection(envId);
+      const auth = prepared?.httpAuthorization;
+      if (!prepared || !auth || auth._tag !== "Bearer") {
+        return new Response("Not connected", { status: 401 });
+      }
+      const parsed =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      const targetUrl = new URL("/api/fleet/voice/calls", prepared.httpBaseUrl).toString();
+      return fetch(targetUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          "Content-Type": "application/json",
+          "x-t3-orchestration-protocol": "2",
+        },
+        body: JSON.stringify({ ...parsed, thread: input.threadId }),
+        ...(init?.signal ? { signal: init.signal } : {}),
+      });
+    },
+  });
+  return opener(input, handlers);
+}
+
 const platform: VoiceModePlatform = {
   resolveMessage: m,
   // The DOM's overloaded addEventListener does not fit the structural `never`
@@ -52,19 +109,26 @@ const platform: VoiceModePlatform = {
   validateTarget: makeVoiceSessionValidator(
     runOnConnectionRuntime,
     m,
-    (target, binding) => desktopVoiceAllowed(EnvironmentId.make(target.environmentId), binding),
+    (target, binding) => {
+      const envId = EnvironmentId.make(target.environmentId);
+      return hasFleetVoiceEnabled(envId) || desktopVoiceAllowed(envId, binding);
+    },
     (target, instanceId) =>
       resolveDesktopVoiceDriver(EnvironmentId.make(target.environmentId), instanceId),
   ),
   getMicrophone: () => getMicrophone(chooseRecordingMicrophone, hasPresentedActiveVoiceInput),
   streamForTrack: (track) => new MediaStream([track as MediaStreamTrack]),
   playRemoteAudio,
-  openSession: (input, handlers) =>
-    input.binding &&
-    (input.binding.driver !== "codex" ||
-      desktopVoiceAllowed(EnvironmentId.make(input.environmentId), input.binding))
+  openSession: (input, handlers) => {
+    const envId = EnvironmentId.make(input.environmentId);
+    if (hasFleetVoiceEnabled(envId)) {
+      return openFleetVoice(input, handlers);
+    }
+    return input.binding &&
+      (input.binding.driver !== "codex" || desktopVoiceAllowed(envId, input.binding))
       ? openDesktopVoice(input, handlers)
-      : openSession(input, handlers),
+      : openSession(input, handlers);
+  },
 };
 
 export const launchEmptyVoiceThread = makeVoiceThreadLauncher(runOnConnectionRuntime, "web");
