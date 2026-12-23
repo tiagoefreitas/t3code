@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  OPENAI_API_REALTIME_CALLS_URL,
   OPENAI_CODEX_DEVICE_TOKEN_URL,
   OPENAI_CODEX_DEVICE_USER_CODE_URL,
   OPENAI_CODEX_DEVICE_VERIFICATION_URI,
@@ -10,6 +11,7 @@ import {
   decodeChatGptAccountId,
   encodePcm16Wav,
   ensureFreshDirectCodexTokens,
+  isOpenAiApiCreditsExhausted,
   makeDirectCodexVoiceOpener,
   pollDirectCodexDeviceAuth,
   refreshDirectCodexTokens,
@@ -239,5 +241,166 @@ describe("directCodex", () => {
     });
     expect(errors).toEqual([]);
     stop();
+  });
+
+  it("uses OpenAI API credits first and falls back to ChatGPT subscription when credits run out", async () => {
+    const token: DirectCodexTokens = {
+      access: makeJwt("acct-sub"),
+      refresh: "rt",
+      expires: Number.MAX_SAFE_INTEGER,
+      accountId: "acct-sub",
+    };
+    const calls: string[] = [];
+    let failWithQuota = false;
+    const fetchFn: FetchLike = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push(url);
+      if (url === OPENAI_API_REALTIME_CALLS_URL) {
+        const headers = init?.headers as Record<string, string>;
+        expect(headers.Authorization).toBe("Bearer sk-test-credits-123456");
+        expect(headers["Content-Type"]).toContain("multipart/form-data; boundary=");
+        expect(String(init?.body)).toContain('"type":"realtime"');
+        expect(String(init?.body)).toContain('"delegate_to_thread"');
+        if (failWithQuota) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "insufficient_quota", message: "You exceeded your current quota" },
+            }),
+            { status: 429 },
+          );
+        }
+        return new Response("v=0\r\napi-answer", { status: 201 });
+      }
+      expect(url).toBe(OPENAI_CODEX_REALTIME_CALLS_URL);
+      return new Response("v=0\r\nsub-answer", { status: 201 });
+    });
+
+    const registry = AtomRegistry.make();
+    const open = makeDirectCodexVoiceOpener({
+      creationSource: "web",
+      appAtomRegistry: registry,
+      threadState: () => Atom.make({ status: "loading" } as unknown as never) as unknown as never,
+      getRegistry: async () => ({}) as never,
+      getTokens: async () => token,
+      getOpenAiApiKey: async () => "sk-test-credits-123456",
+      fetchFn,
+      uuid: () => "uuid-api",
+    });
+
+    const target = {
+      environmentId: "env-any",
+      threadId: "thread-1",
+      offerSdp: "v=0\r\noffer",
+      binding: {
+        instanceId: "antigravity",
+        driver: "antigravity" as const,
+        providerThreadId: null,
+        model: "gemini-4-neon",
+      },
+    };
+
+    // 1) First call uses API credits directly and handles OpenAI Realtime API transcripts
+    const received1: unknown[] = [];
+    const events1 = {
+      readyState: "open",
+      onmessage: null as ((event: { data: unknown }) => void) | null,
+      onopen: null as (() => void) | null,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    const stop1 = open(
+      { ...target, events: events1 },
+      {
+        onEvent: (event) => received1.push(event),
+        onError: (msg) => {
+          throw new Error(msg);
+        },
+        onEnd: () => {},
+      },
+    );
+    await vi.waitFor(() => {
+      expect(received1).toContainEqual({ type: "answer", sdp: "v=0\r\napi-answer" });
+      expect(received1).toContainEqual({ type: "started" });
+    });
+    events1.onmessage?.({
+      data: JSON.stringify({
+        type: "conversation.item.input_audio_transcription.completed",
+        transcript: "Olá no modo API",
+      }),
+    });
+    events1.onmessage?.({
+      data: JSON.stringify({
+        type: "response.output_audio_transcript.delta",
+        delta: "Resposta ",
+      }),
+    });
+    events1.onmessage?.({
+      data: JSON.stringify({
+        type: "response.output_audio_transcript.done",
+        transcript: "Resposta em português",
+      }),
+    });
+    expect(received1).toContainEqual({
+      type: "transcript.done",
+      role: "user",
+      text: "Olá no modo API",
+    });
+    expect(received1).toContainEqual({
+      type: "transcript.delta",
+      role: "assistant",
+      delta: "Resposta ",
+    });
+    expect(received1).toContainEqual({
+      type: "transcript.done",
+      role: "assistant",
+      text: "Resposta em português",
+    });
+    stop1();
+
+    // 2) Once API credits run out (429 insufficient_quota), immediately falls back to subscription
+    failWithQuota = true;
+    const received2: unknown[] = [];
+    const stop2 = open(
+      { ...target },
+      {
+        onEvent: (event) => received2.push(event),
+        onError: (msg) => {
+          throw new Error(msg);
+        },
+        onEnd: () => {},
+      },
+    );
+    await vi.waitFor(() => {
+      expect(received2).toContainEqual({ type: "answer", sdp: "v=0\r\nsub-answer" });
+      expect(received2).toContainEqual({ type: "started" });
+    });
+    stop2();
+
+    // 3) Next call during cooldown skips exhausted API and goes straight to subscription
+    const received3: unknown[] = [];
+    const stop3 = open(
+      { ...target },
+      {
+        onEvent: (event) => received3.push(event),
+        onError: (msg) => {
+          throw new Error(msg);
+        },
+        onEnd: () => {},
+      },
+    );
+    await vi.waitFor(() => {
+      expect(received3).toContainEqual({ type: "answer", sdp: "v=0\r\nsub-answer" });
+    });
+    stop3();
+
+    expect(calls).toEqual([
+      OPENAI_API_REALTIME_CALLS_URL,
+      OPENAI_API_REALTIME_CALLS_URL,
+      OPENAI_CODEX_REALTIME_CALLS_URL,
+      OPENAI_CODEX_REALTIME_CALLS_URL,
+    ]);
+    expect(isOpenAiApiCreditsExhausted(402, "")).toBe(true);
+    expect(isOpenAiApiCreditsExhausted(429, '{"error":{"code":"rate_limit_exceeded"}}')).toBe(
+      false,
+    );
   });
 });

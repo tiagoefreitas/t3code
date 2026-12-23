@@ -20,18 +20,95 @@ export const OPENAI_CODEX_DEVICE_REDIRECT_URI = `${OPENAI_CODEX_AUTH_BASE_URL}/d
 export const OPENAI_CODEX_TRANSCRIBE_URL = "https://chatgpt.com/backend-api/transcribe";
 export const OPENAI_CODEX_REALTIME_CALLS_URL =
   "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas";
+export const OPENAI_API_REALTIME_CALLS_URL = "https://api.openai.com/v1/realtime/calls";
 
 const DEVICE_CODE_TIMEOUT_MS = 900_000;
 const REFRESH_MARGIN_MS = 60_000;
+const API_EXHAUSTION_COOLDOWN_MS = 10 * 60_000;
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 const DIRECT_REALTIME_MODEL = "gpt-live-1.1-codex";
 const DIRECT_REALTIME_VOICE = "cove";
+const OPENAI_API_REALTIME_MODEL = "gpt-realtime";
+const OPENAI_API_REALTIME_VOICE = "cedar";
+const DELEGATE_TOOL_NAME = "delegate_to_thread";
 const DIRECT_VOICE_INSTRUCTIONS = [
   "You are the live voice interface for the user's current T3 Code thread.",
   "Reply in the user's current language. Use European Portuguese from Portugal for Portuguese, and English for English.",
   "Delegate every question about the user's conversation, project, files, tools, or carrying out work to the client. Use the user's words and language. Never invent results or progress.",
   "Keep acknowledgements short. When the client replies, speak the result concisely. Handle greetings and voice controls directly.",
 ].join(" ");
+const OPENAI_API_VOICE_INSTRUCTIONS = [
+  DIRECT_VOICE_INSTRUCTIONS,
+  `Use the ${DELEGATE_TOOL_NAME} function tool for any question or task about the user's conversation, project, files, code, tools, or carrying out work.`,
+].join(" ");
+const API_EXHAUSTION_MARKERS = [
+  "insufficient_quota",
+  "billing_hard_limit_reached",
+  "exceeded your current quota",
+  "credit balance",
+  "billing_not_active",
+  "quota",
+] as const;
+
+export function isOpenAiApiCreditsExhausted(status: number, body: string): boolean {
+  if (status === 402) return true;
+  if (status !== 403 && status !== 429) return false;
+  const lower = body.toLowerCase();
+  if (status === 403) {
+    return lower.includes("billing") || lower.includes("quota") || lower.includes("credit");
+  }
+  return API_EXHAUSTION_MARKERS.some((marker) => lower.includes(marker));
+}
+
+function buildOpenAiRealtimeMultipart(
+  offerSdp: string,
+  model: string,
+  voice: string,
+  boundary: string,
+): string {
+  const session = JSON.stringify({
+    type: "realtime",
+    model,
+    instructions: OPENAI_API_VOICE_INSTRUCTIONS,
+    audio: {
+      input: { transcription: { model: "gpt-4o-mini-transcribe" } },
+      output: { voice },
+    },
+    tools: [
+      {
+        type: "function",
+        name: DELEGATE_TOOL_NAME,
+        description:
+          "Send the user's request or question about their conversation, project, files, code, or tools to the active T3 Code thread and return the answer.",
+        parameters: {
+          type: "object",
+          properties: {
+            request: {
+              type: "string",
+              description: "The user's request in the user's own words and language.",
+            },
+          },
+          required: ["request"],
+        },
+      },
+    ],
+    tool_choice: "auto",
+  });
+  return [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="sdp"',
+    "Content-Type: application/sdp",
+    "",
+    offerSdp,
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="session"',
+    "Content-Type: application/json",
+    "",
+    session,
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+}
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -407,9 +484,27 @@ export interface DirectCodexVoicePlatform {
   }) => Atom.Atom<EnvironmentThreadState>;
   readonly getRegistry: (signal: AbortSignal) => Promise<Registry>;
   readonly getTokens: (signal?: AbortSignal) => Promise<DirectCodexTokens | null>;
+  readonly getOpenAiApiKey?: (signal?: AbortSignal) => Promise<string | null>;
+  readonly openAiRealtimeModel?: string;
+  readonly openAiRealtimeVoice?: string;
   readonly fetchFn: FetchLike;
   readonly uuid: () => string;
   readonly resolveDriver?: (id: EnvironmentId, instanceId: string) => VoiceBindingDriver | null;
+}
+
+function readFunctionDelegationInput(
+  msg: Record<string, unknown>,
+): { id: string; text: string } | null {
+  if (msg.name !== DELEGATE_TOOL_NAME) return null;
+  const id = typeof msg.call_id === "string" ? msg.call_id.trim() : "";
+  if (!id || typeof msg.arguments !== "string") return null;
+  try {
+    const parsed = JSON.parse(msg.arguments) as Record<string, unknown>;
+    const text = typeof parsed.request === "string" ? parsed.request.trim() : "";
+    return text ? { id, text } : null;
+  } catch {
+    return null;
+  }
 }
 
 function readTranscriptText(item: unknown): string {
@@ -452,6 +547,7 @@ function readDelegationInput(item: unknown): { id: string; text: string } | null
 export function makeDirectCodexVoiceOpener(
   platform: DirectCodexVoicePlatform,
 ): VoiceModePlatform["openSession"] {
+  let exhaustedApiKey: { readonly key: string; readonly until: number } | null = null;
   return (input, handlers) => {
     const { binding, events } = input;
     if (!binding) {
@@ -487,15 +583,79 @@ export function makeDirectCodexVoiceOpener(
     };
 
     void (async () => {
+      const rawApiKey = platform.getOpenAiApiKey
+        ? (await platform.getOpenAiApiKey(signal))?.trim() || null
+        : null;
+      if (signal.aborted) return;
+      const apiKeyUsable =
+        rawApiKey !== null &&
+        !(exhaustedApiKey && exhaustedApiKey.key === rawApiKey && Date.now() < exhaustedApiKey.until);
       const tokens = await platform.getTokens(signal);
       if (signal.aborted) return;
-      if (!tokens) {
+      if (!apiKeyUsable && !tokens) {
         return fail(
           "Sign in to your Codex subscription in Settings → Voice to use Live Voice directly.",
         );
       }
       const registry = await platform.getRegistry(signal);
       if (signal.aborted) return;
+
+      const dispatchDelegation = (
+        delegation: { readonly id: string; readonly text: string },
+        mode: "quicksilver" | "openai-realtime",
+      ) => {
+        if (seen.has(delegation.id)) return;
+        if (delegation.text.length > 12_000 || seen.size >= 300) {
+          return fail("Voice request limit reached.");
+        }
+        seen.add(delegation.id);
+        void handoffVoiceRequest(
+          {
+            creationSource: platform.creationSource,
+            appAtomRegistry: platform.appAtomRegistry,
+            threadState: platform.threadState,
+            uuid: platform.uuid,
+            ...(platform.resolveDriver ? { resolveDriver: platform.resolveDriver } : {}),
+            enabled: () => !stopped,
+          },
+          bindingRef,
+          registry,
+          id,
+          threadId,
+          delegation.text,
+          signal,
+        )
+          .then((answer) => {
+            if (stopped || signal.aborted) return;
+            if (!answer) {
+              return fail("Check the selected thread for the result of your voice request.");
+            }
+            if (!events || events.readyState !== "open" || !events.send) return;
+            if (mode === "openai-realtime") {
+              events.send(
+                JSON.stringify({
+                  type: "conversation.item.create",
+                  item: {
+                    type: "function_call_output",
+                    call_id: delegation.id,
+                    output: answer,
+                  },
+                }),
+              );
+              events.send(JSON.stringify({ type: "response.create" }));
+              return;
+            }
+            events.send(
+              JSON.stringify({
+                type: "delegation.context.append",
+                delegation_item_id: delegation.id,
+                channel: "speakable",
+                content: [{ type: "input_text", text: answer }],
+              }),
+            );
+          })
+          .catch(() => fail("Check the selected thread for the result of your voice request."));
+      };
 
       if (events) {
         events.onmessage = (event) => {
@@ -517,6 +677,27 @@ export function makeDirectCodexVoiceOpener(
             if (text) handlers.onEvent({ type: "transcript.done", role: "assistant", text });
             return;
           }
+          if (type === "conversation.item.input_audio_transcription.completed") {
+            const text = typeof msg.transcript === "string" ? msg.transcript.trim() : "";
+            if (text) handlers.onEvent({ type: "transcript.done", role: "user", text });
+            return;
+          }
+          if (
+            type === "response.output_audio_transcript.delta" ||
+            type === "response.audio_transcript.delta"
+          ) {
+            const delta = typeof msg.delta === "string" ? msg.delta : "";
+            if (delta) handlers.onEvent({ type: "transcript.delta", role: "assistant", delta });
+            return;
+          }
+          if (
+            type === "response.output_audio_transcript.done" ||
+            type === "response.audio_transcript.done"
+          ) {
+            const text = typeof msg.transcript === "string" ? msg.transcript.trim() : "";
+            if (text) handlers.onEvent({ type: "transcript.done", role: "assistant", text });
+            return;
+          }
           if (type === "turn.done" && msg.turn && typeof msg.turn === "object") {
             const turn = msg.turn as Record<string, unknown>;
             const role =
@@ -526,49 +707,63 @@ export function makeDirectCodexVoiceOpener(
             return;
           }
           if (type === "error") {
+            const errObj =
+              msg.error && typeof msg.error === "object"
+                ? (msg.error as Record<string, unknown>)
+                : null;
+            if (errObj?.code === "response_cancel_not_active") return;
             return fail("Direct Codex voice session reported an error.");
           }
           if (type === "delegation.created") {
             const delegation = readDelegationInput(msg.item);
-            if (!delegation || seen.has(delegation.id)) return;
-            if (delegation.text.length > 12_000 || seen.size >= 300) {
-              return fail("Voice request limit reached.");
-            }
-            seen.add(delegation.id);
-            void handoffVoiceRequest(
-              {
-                creationSource: platform.creationSource,
-                appAtomRegistry: platform.appAtomRegistry,
-                threadState: platform.threadState,
-                uuid: platform.uuid,
-                ...(platform.resolveDriver ? { resolveDriver: platform.resolveDriver } : {}),
-                enabled: () => !stopped,
-              },
-              bindingRef,
-              registry,
-              id,
-              threadId,
-              delegation.text,
-              signal,
-            )
-              .then((answer) => {
-                if (stopped || signal.aborted) return;
-                if (!answer) {
-                  return fail("Check the selected thread for the result of your voice request.");
-                }
-                if (events.readyState !== "open" || !events.send) return;
-                events.send(
-                  JSON.stringify({
-                    type: "delegation.context.append",
-                    delegation_item_id: delegation.id,
-                    channel: "speakable",
-                    content: [{ type: "input_text", text: answer }],
-                  }),
-                );
-              })
-              .catch(() => fail("Check the selected thread for the result of your voice request."));
+            if (delegation) dispatchDelegation(delegation, "quicksilver");
+            return;
+          }
+          if (type === "response.function_call_arguments.done") {
+            const delegation = readFunctionDelegationInput(msg);
+            if (delegation) dispatchDelegation(delegation, "openai-realtime");
           }
         };
+      }
+
+      if (apiKeyUsable && rawApiKey) {
+        const boundary = `----T3VoiceRealtime${platform.uuid().replaceAll("-", "")}`;
+        const apiResponse = await platform.fetchFn(OPENAI_API_REALTIME_CALLS_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${rawApiKey}`,
+            "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          },
+          body: buildOpenAiRealtimeMultipart(
+            input.offerSdp,
+            platform.openAiRealtimeModel ?? OPENAI_API_REALTIME_MODEL,
+            platform.openAiRealtimeVoice ?? OPENAI_API_REALTIME_VOICE,
+            boundary,
+          ),
+          signal,
+        });
+        if (signal.aborted) return;
+        const apiAnswer = await apiResponse.text();
+        if ((apiResponse.status === 200 || apiResponse.status === 201) && apiAnswer.startsWith("v=0")) {
+          handlers.onEvent({ type: "answer", sdp: apiAnswer });
+          handlers.onEvent({ type: "started" });
+          return;
+        }
+        if (isOpenAiApiCreditsExhausted(apiResponse.status, apiAnswer)) {
+          exhaustedApiKey = { key: rawApiKey, until: Date.now() + API_EXHAUSTION_COOLDOWN_MS };
+        }
+        const canFallback =
+          tokens !== null &&
+          [401, 402, 403, 429, 500, 502, 503, 504].includes(apiResponse.status);
+        if (!canFallback) {
+          return fail(`OpenAI Realtime API voice call failed (HTTP ${apiResponse.status}).`);
+        }
+      }
+
+      if (!tokens) {
+        return fail(
+          "Sign in to your Codex subscription in Settings → Voice to use Live Voice directly.",
+        );
       }
 
       const response = await platform.fetchFn(OPENAI_CODEX_REALTIME_CALLS_URL, {

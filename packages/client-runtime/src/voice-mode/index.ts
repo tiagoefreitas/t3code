@@ -24,11 +24,13 @@ export { makeMacVoiceOpener, macVoiceTerminal, voiceAudioHost } from "./macVoice
 export { makeMacDictation } from "./macDictation.ts";
 export { openVoiceChannel, uploadDictation, type MacVoiceCrypto } from "./macVoiceChannel.ts";
 export {
+  OPENAI_API_REALTIME_CALLS_URL,
   OPENAI_CODEX_DEVICE_VERIFICATION_URI,
   buildMultipartWavBody,
   decodeChatGptAccountId,
   encodePcm16Wav,
   ensureFreshDirectCodexTokens,
+  isOpenAiApiCreditsExhausted,
   makeDirectCodexVoiceOpener,
   pollDirectCodexDeviceAuth,
   refreshDirectCodexTokens,
