@@ -16,6 +16,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 
 const AUTH_KEY = "t3code.voice.direct-codex-auth.v1";
 const DICTATION_KEY = "t3code.voice.direct-codex-dictation.v1";
+const OPENAI_API_KEY_STORE = "t3code.voice.direct-openai-api-key.v1";
 const DEVICE_ONLY = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 
 export const directCodexFetch: FetchLike = (input, init) =>
@@ -73,6 +74,17 @@ async function readStoredDirectCodexDictation(): Promise<boolean> {
   }
 }
 
+async function readStoredDirectOpenAiApiKey(): Promise<string | null> {
+  await whenProtectedDataAvailable();
+  try {
+    const raw = await SecureStore.getItemAsync(OPENAI_API_KEY_STORE, DEVICE_ONLY);
+    const trimmed = raw?.trim() ?? "";
+    return trimmed && trimmed !== "null" ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 const storedTokensAtom = Atom.make(Effect.promise(readStoredDirectCodexTokens)).pipe(
   Atom.keepAlive,
 );
@@ -98,6 +110,38 @@ export const directCodexDictationAtom = Atom.make((get) => {
   if (override !== undefined) return override;
   return AsyncResult.getOrElse(get(storedDirectDictationAtom), () => false);
 });
+
+const storedOpenAiApiKeyAtom = Atom.make(Effect.promise(readStoredDirectOpenAiApiKey)).pipe(
+  Atom.keepAlive,
+);
+const overrideOpenAiApiKeyAtom = Atom.make<string | null | undefined>(undefined).pipe(
+  Atom.keepAlive,
+);
+
+export const directOpenAiApiKeyAtom = Atom.make((get) => {
+  const override = get(overrideOpenAiApiKeyAtom);
+  if (override !== undefined) return override;
+  return AsyncResult.getOrElse(get(storedOpenAiApiKeyAtom), () => null);
+});
+
+export async function saveDirectOpenAiApiKey(apiKey: string | null): Promise<void> {
+  const normalized = apiKey?.trim() || null;
+  try {
+    SecureStore.setItem(OPENAI_API_KEY_STORE, normalized ?? "null", DEVICE_ONLY);
+  } catch (cause) {
+    if (normalized) throw cause;
+  }
+  appAtomRegistry.set(overrideOpenAiApiKeyAtom, normalized);
+}
+
+export async function getDirectOpenAiApiKey(): Promise<string | null> {
+  let key = appAtomRegistry.get(directOpenAiApiKeyAtom);
+  if (!key) {
+    key = await readStoredDirectOpenAiApiKey();
+    appAtomRegistry.set(overrideOpenAiApiKeyAtom, key);
+  }
+  return key;
+}
 
 export async function saveDirectCodexTokens(tokens: DirectCodexTokens | null): Promise<void> {
   try {

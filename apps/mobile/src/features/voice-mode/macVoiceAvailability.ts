@@ -10,7 +10,7 @@ import { environmentSession, sessionHasScope } from "../../state/session";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { type VoiceBinding, type VoiceBindingDriver } from "@t3tools/client-runtime/voice-mode";
-import { directCodexSignedInAtom } from "./directCodexAuth";
+import { directCodexSignedInAtom, directOpenAiApiKeyAtom } from "./directCodexAuth";
 import {
   macVoiceAccessAtom,
   macVoiceEnabledAtom,
@@ -60,7 +60,7 @@ export const threadLiveVoiceTransportAtom = Atom.family((id: EnvironmentId) =>
       return null;
     }
     const source = get(liveVoiceSourceAtom);
-    const directReady = get(directCodexSignedInAtom);
+    const directReady = get(directCodexSignedInAtom) || get(directOpenAiApiKeyAtom) !== null;
     const host = threadAudioHost(id);
     const macReady = host !== null && get(macVoiceAccessAtom(host));
 

@@ -7,6 +7,8 @@ import {
   completeDirectCodexLogin,
   directCodexDictationAtom,
   directCodexTokensAtom,
+  directOpenAiApiKeyAtom,
+  saveDirectOpenAiApiKey,
   signOutDirectCodex,
   startDirectCodexLogin,
 } from "../voice-mode/directCodexAuth";
@@ -21,7 +23,7 @@ import { AsyncResult } from "effect/reactivity";
 import { getRecordingPermissionsAsync, requestRecordingPermissionsAsync } from "expo-audio";
 import { useNavigation } from "@react-navigation/native";
 import { useEffect, useRef, useState } from "react";
-import { Linking, Platform, useWindowDimensions, View } from "react-native";
+import { Linking, Platform, TextInput, useWindowDimensions, View } from "react-native";
 import Reanimated, { ReduceMotion, useAnimatedStyle, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -384,6 +386,106 @@ function DirectCodexAccountSection({ onSignedIn }: { onSignedIn?: () => void }) 
   );
 }
 
+function DirectOpenAiApiKeySection() {
+  const gt = useGT();
+  const storedKey = useAtomValue(directOpenAiApiKeyAtom);
+  const [draft, setDraft] = useState("");
+  const [editing, setEditing] = useState(false);
+
+  const maskKey = (key: string) =>
+    key.length > 10 ? `${key.slice(0, 7)}…${key.slice(-4)}` : "••••••";
+
+  const save = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    await saveDirectOpenAiApiKey(trimmed);
+    setDraft("");
+    setEditing(false);
+  };
+
+  return (
+    <SettingsSection
+      title={gt`OpenAI API key (Live Voice credits)`}
+      footer={gt`Uses OpenAI Realtime API credits first for Live Voice, and automatically switches to your ChatGPT subscription when credits run out. Stored only in this device's keychain.`}
+    >
+      {storedKey && !editing ? (
+        <>
+          <VoiceStatusRow
+            label={gt`OpenAI Realtime API`}
+            description={gt`Configured · ${{ key: maskKey(storedKey) }} (API credits first)`}
+          />
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow
+              icon="key"
+              label={gt`Replace API key`}
+              onPress={() => {
+                setDraft("");
+                setEditing(true);
+              }}
+            />
+          </View>
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow
+              tone="danger"
+              label={gt`Remove API key`}
+              onPress={() =>
+                Dialog.confirm({
+                  title: gt`Remove OpenAI API key?`,
+                  message: gt`Direct Live Voice will use your ChatGPT subscription directly.`,
+                  confirmText: gt`Remove`,
+                  destructive: true,
+                  onConfirm: () => void saveDirectOpenAiApiKey(null),
+                })
+              }
+            />
+          </View>
+        </>
+      ) : editing ? (
+        <>
+          <View className="px-4 py-3">
+            <TextInput
+              value={draft}
+              onChangeText={setDraft}
+              placeholder="sk-proj-..."
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry
+              className="text-foreground text-[15px] py-2"
+            />
+          </View>
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow
+              icon="checkmark.circle"
+              label={gt`Save API key`}
+              disabled={!draft.trim()}
+              onPress={() => void save()}
+            />
+          </View>
+          <View className="border-t border-border-subtle">
+            <SettingsActionRow
+              tone="danger"
+              label={gt`Cancel`}
+              onPress={() => {
+                setDraft("");
+                setEditing(false);
+              }}
+            />
+          </View>
+        </>
+      ) : (
+        <SettingsActionRow
+          icon="key"
+          label={gt`Add OpenAI API key`}
+          onPress={() => {
+            setDraft("");
+            setEditing(true);
+          }}
+        />
+      )}
+    </SettingsSection>
+  );
+}
+
 export function SettingsVoiceRouteScreen() {
   const gt = useGT();
   const m = useMessages();
@@ -393,6 +495,8 @@ export function SettingsVoiceRouteScreen() {
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const { grant, environments, isReady, grantEnvironment } = useGrantEnvironment();
   const directCodexTokens = useAtomValue(directCodexTokensAtom);
+  const directOpenAiApiKey = useAtomValue(directOpenAiApiKeyAtom);
+  const directLiveVoiceReady = Boolean(directCodexTokens || directOpenAiApiKey);
   const directCodexDictation = useAtomValue(directCodexDictationAtom);
   const liveVoiceEnabled = useAtomValue(liveVoiceEnabledAtom);
   const liveVoiceSource = useAtomValue(liveVoiceSourceAtom);
@@ -568,7 +672,7 @@ export function SettingsVoiceRouteScreen() {
             <ListChoiceRow
               label={gt`Automatic`}
               description={
-                directCodexTokens
+                directLiveVoiceReady
                   ? gt`Uses any online environment, and falls back to Direct on this device when offline.`
                   : gt`Uses any online environment that supports Live Voice.`
               }
@@ -579,13 +683,17 @@ export function SettingsVoiceRouteScreen() {
             <ListChoiceRow
               label={gt`Direct (this device)`}
               description={
-                directCodexTokens
-                  ? gt`Connects directly to Codex Live Voice from this device without a Mac or server helper.`
-                  : gt`Sign in with ChatGPT below to use Direct Live Voice on this device.`
+                directOpenAiApiKey && directCodexTokens
+                  ? gt`Uses OpenAI API credits first, then falls back to your ChatGPT subscription.`
+                  : directOpenAiApiKey
+                    ? gt`Connects directly via your OpenAI API key on this device.`
+                    : directCodexTokens
+                      ? gt`Connects directly to Codex Live Voice from this device without a Mac or server helper.`
+                      : gt`Add an OpenAI API key or sign in with ChatGPT below to use Direct Live Voice.`
               }
               separated
               selected={liveVoiceSource === "direct"}
-              disabled={!prefsReady || !directCodexTokens}
+              disabled={!prefsReady || !directLiveVoiceReady}
               onPress={() => void savePreferences({ liveVoiceSource: "direct" })}
             />
             {environments.map((environment) => (
@@ -595,7 +703,7 @@ export function SettingsVoiceRouteScreen() {
                 description={
                   environment.connection.phase === "connected"
                     ? gt`Connected · Uses this environment for Live Voice.`
-                    : directCodexTokens
+                    : directLiveVoiceReady
                       ? gt`Offline · Falls back to Direct on this device.`
                       : gt`Not connected`
                 }
@@ -609,6 +717,7 @@ export function SettingsVoiceRouteScreen() {
         ) : null}
 
         <DirectCodexAccountSection />
+        <DirectOpenAiApiKeySection />
 
         {sheetEnvironment ? (
           <CloudVoiceSheet

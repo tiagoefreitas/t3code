@@ -16,7 +16,11 @@ import { m } from "../../i18n/messages";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentThreadDetails } from "../../state/threads";
-import { directCodexFetch, getValidDirectCodexTokens } from "./directCodexAuth";
+import {
+  directCodexFetch,
+  getDirectOpenAiApiKey,
+  getValidDirectCodexTokens,
+} from "./directCodexAuth";
 import {
   macVoiceEnabledAtom,
   macVoiceNative,
@@ -84,6 +88,7 @@ export const openDirectCodexVoice = makeDirectCodexVoiceOpener({
   threadState: environmentThreadDetails.stateAtom,
   getRegistry,
   getTokens: getValidDirectCodexTokens,
+  getOpenAiApiKey: getDirectOpenAiApiKey,
   fetchFn: directCodexFetch,
   uuid: uuidv4,
   resolveDriver: resolveMobileVoiceDriver,
